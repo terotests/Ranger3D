@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The screen passes after the 3D layer (rg.three("scene", { post }),
-//! rg3d scene3d.rs `Post`): bloom, exposure, ACES tone mapping and a
-//! vignette.
+//! rg3d scene3d.rs `Post`): depth of field, bloom, exposure, ACES tone
+//! mapping and a vignette.
 //!
 //! With any of them on, the 3D layer is drawn into a picture of its own the
 //! size of the surface (cleared see-through, with its own depth) instead of
@@ -12,6 +12,15 @@
 //!                  ½ ◄─up+── ¼ ◄─up+── ⅛ …  (each level adds the coarser one, a tent)
 //!  frame ◄─final── scene + ½ × intensity, × exposure, tone mapped, vignette
 //! ```
+//!
+//! Depth of field reads the picture's depth (a depth texture then, not a
+//! renderbuffer): each pixel's distance from the depth, its circle of
+//! confusion from how far it is from the focus. A half-size pass gathers 24
+//! taps over the largest circle (a tap counts when its own circle reaches
+//! the pixel; one behind the pixel no further than the pixel's own circle,
+//! so a blurred background does not spread over a sharp tower), and the
+//! final pass mixes it in by the pixel's circle, or by a nearer blurred
+//! thing's that reaches over it.
 //!
 //! The 2D drawn before the layer stays under it and the 2D after it on top,
 //! untouched. Every bloom level is half the one before, so the chain costs
@@ -29,6 +38,46 @@ void main() {
   vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);
   t = p * 0.5 + 0.5;
   gl_Position = vec4(p, 0.0, 1.0);
+}";
+
+/// Distance and the circle of confusion from the depth texture (`dep`, its
+/// size the picture's or more: `dr.zw` scales uv to it). Window depth d is
+/// (1/n - 1/z) / (1/n - 1/f) with n, f the depth range (scene3d.rs).
+const DOF_LIB: &str = "
+uniform highp sampler2D dep;
+uniform vec4 dr;   // depth's near and far ends, uv scale into dep
+uniform vec4 fc;   // focus, range (sharp ± it), largest circle (px), on
+float zat(vec2 u) {
+  float d = texture(dep, u * dr.zw).r;
+  return 1.0 / (1.0 / dr.x - d * (1.0 / dr.x - 1.0 / dr.y));
+}
+float coc(float z) { return fc.z * clamp(2.0 * (abs(z - fc.x) - fc.y) / z, 0.0, 1.0); }
+";
+
+/// The blurred scene at half size: 24 taps on a golden-angle disc as wide as
+/// the largest circle, each by whether its circle reaches the pixel.
+const DOF_FS: &str = "
+uniform sampler2D tex;
+uniform vec2 px;   // a full-size texel
+in vec2 t;
+out vec4 o;
+void main() {
+  float zc = zat(t);
+  float cc = coc(zc);
+  vec4 sum = texture(tex, t);
+  float ws = 1.0;
+  for (int i = 0; i < 24; i++) {
+    float r = sqrt((float(i) + 0.5) / 24.0) * fc.z;
+    float a = float(i) * 2.3999632;
+    vec2 u = t + vec2(cos(a), sin(a)) * r * px;
+    float z = zat(u);
+    float c = coc(z);
+    if (z > zc) c = min(c, cc);
+    float w = clamp(c - r + 1.0, 0.0, 1.0);
+    sum += texture(tex, u) * w;
+    ws += w;
+  }
+  o = sum / ws;
 }";
 
 /// The scene's bright part at half size: four taps (a box over 4×4 texels by
@@ -89,10 +138,10 @@ void main() {
 /// The layer back into the frame: the scene (premultiplied) and the bloom,
 /// exposure, tone mapping (ACES, Narkowicz's fit) and the vignette; laid
 /// over what is under it (blend ONE, ONE_MINUS_SRC_ALPHA).
-const FINAL_FS: &str = "#version 300 es
-precision highp float;
+const FINAL_FS: &str = "
 uniform sampler2D tex;
 uniform sampler2D glow;
+uniform sampler2D blurred;
 uniform vec4 k;    // bloom intensity, exposure, tonemap (1), bloom on (1)
 uniform vec4 vg;   // vignette amount, softness, aspect, 0
 in vec2 t;
@@ -100,6 +149,19 @@ out vec4 o;
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 void main() {
   vec4 s = texture(tex, t);
+  if (fc.w > 0.5) {
+    // the pixel's circle, or a nearer blurred thing's reaching over it
+    float zc = zat(t);
+    float c = coc(zc);
+    vec2 px = vec2(dFdx(t.x), dFdy(t.y));
+    for (int i = 0; i < 8; i++) {
+      float r = fc.z * (i < 4 ? 0.4 : 0.85);
+      float a = float(i) * 0.7853982 + (i < 4 ? 0.0 : 0.3926991);
+      float z = zat(t + vec2(cos(a), sin(a)) * r * px);
+      if (z < zc) { float cn = coc(z); c = max(c, cn * clamp(cn - r + 1.0, 0.0, 1.0)); }
+    }
+    s = mix(s, texture(blurred, t), smoothstep(0.5, 2.5, c));
+  }
   vec3 c = s.rgb * k.y;
   vec3 b = k.w > 0.5 ? texture(glow, t).rgb * k.x : vec3(0.0);
   float a = s.a;
@@ -122,7 +184,8 @@ void main() {
 
 /// The passes' settings as the 3D layer command carries them (scene3d.rs
 /// `Post::extras`): bloom intensity, threshold, knee, radius, tonemap,
-/// exposure, vignette, its softness.
+/// exposure, vignette, its softness; then optionally depth of field: the
+/// largest circle (px at 1080 high), focus, range, the depth's near and far ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub bloom: f32,
@@ -133,6 +196,13 @@ pub struct Settings {
     pub exposure: f32,
     pub vignette: f32,
     pub vsoft: f32,
+    /// depth of field: the largest circle of confusion in px at 1080 high (0: off)
+    pub dof: f32,
+    pub focus: f32,
+    pub range: f32,
+    /// the depth's near and far ends (scene3d.rs `depth_range`)
+    pub dnear: f32,
+    pub dfar: f32,
 }
 
 impl Settings {
@@ -150,6 +220,11 @@ impl Settings {
             exposure: x[6].max(0.0),
             vignette: x[7].clamp(0.0, 1.0),
             vsoft: x[8].clamp(0.01, 1.0),
+            dof: if x.len() >= 14 && x[12] > 0.0 && x[13] > x[12] { x[9].clamp(0.0, 32.0) } else { 0.0 },
+            focus: x.get(10).copied().unwrap_or(0.0).max(0.0),
+            range: x.get(11).copied().unwrap_or(0.0).max(0.0),
+            dnear: x.get(12).copied().unwrap_or(0.0),
+            dfar: x.get(13).copied().unwrap_or(0.0),
         })
     }
 }
@@ -164,19 +239,27 @@ struct Pic {
 
 #[derive(Default)]
 pub struct Post {
-    progs: [u32; 4],
-    // per program: tex, px, th / k, vg, glow
-    u: [[i32; 5]; 4],
+    progs: [u32; 5],
+    // per program: tex, px, th / k, vg, glow, blurred, dep, dr, fc
+    u: [[i32; 9]; 5],
     failed: bool,
     scene: Pic,
+    /// the picture's depth: a renderbuffer, or with depth of field a square
+    /// depth texture `dsize` wide (one the size of the picture is not in
+    /// every backend's calls)
     depth: u32,
+    dtex: u32,
+    dsize: i32,
     levels: Vec<Pic>,
+    /// the blurred scene, half size
+    half: Pic,
 }
 
 const BRIGHT: usize = 0;
 const DOWN: usize = 1;
 const UP: usize = 2;
 const FINAL: usize = 3;
+const DOF: usize = 4;
 
 impl Post {
     pub fn new() -> Post {
@@ -190,14 +273,20 @@ impl Post {
         if self.failed {
             return false;
         }
-        for (i, fs) in [BRIGHT_FS, DOWN_FS, UP_FS, FINAL_FS].iter().enumerate() {
-            let p = crate::program(VS, fs, err);
+        let head = "#version 300 es\nprecision highp float;\n";
+        for (i, fs) in [BRIGHT_FS, DOWN_FS, UP_FS, FINAL_FS, DOF_FS].iter().enumerate() {
+            let src = if i >= FINAL { format!("{}{}{}", head, DOF_LIB, fs) } else { fs.to_string() };
+            let p = crate::program(VS, &src, err);
             if p == 0 {
                 self.failed = true;
                 return false;
             }
             self.progs[i] = p;
-            let names = if i == FINAL { ["tex", "glow", "k", "vg", ""] } else { ["tex", "px", "th", "", ""] };
+            let names = match i {
+                FINAL => ["tex", "glow", "k", "vg", "", "blurred", "dep", "dr", "fc"],
+                DOF => ["tex", "px", "", "", "", "", "dep", "dr", "fc"],
+                _ => ["tex", "px", "th", "", "", "", "", "", ""],
+            };
             for (j, n) in names.iter().enumerate() {
                 self.u[i][j] = if n.is_empty() { -1 } else { gl::uniform_location(p, n) };
             }
@@ -237,13 +326,52 @@ impl Post {
     /// Takes the layer's picture (w × h, the surface) into use, cleared
     /// see-through; returns its framebuffer, or None when it cannot be made
     /// (the layer is then drawn into the frame as without passes).
-    pub fn begin(&mut self, w: i32, h: i32, err: &mut String) -> Option<u32> {
+    pub fn begin(&mut self, w: i32, h: i32, dof: bool, err: &mut String) -> Option<u32> {
         if w < 2 || h < 2 || !self.init(err) {
             return None;
         }
-        let mut d = self.depth;
-        let ok = Self::pic(&mut self.scene, w, h, Some(&mut d));
-        self.depth = d;
+        // the depth's kind changes: a new picture
+        if self.scene.fbo != 0 && dof != (self.dtex != 0) {
+            gl::delete_texture(self.scene.tex);
+            gl::delete_framebuffer(self.scene.fbo);
+            self.scene = Pic::default();
+            if self.dtex != 0 {
+                gl::delete_texture(self.dtex);
+                self.dtex = 0;
+                self.dsize = 0;
+            }
+        }
+        let ok = if dof {
+            let fresh = !(self.scene.fbo != 0 && self.scene.w == w && self.scene.h == h);
+            let ok = Self::pic(&mut self.scene, w, h, None);
+            if fresh {
+                if self.depth != 0 {
+                    gl::delete_renderbuffer(self.depth);
+                    self.depth = 0;
+                }
+                let s = w.max(h);
+                if self.dsize != s {
+                    if self.dtex != 0 {
+                        gl::delete_texture(self.dtex);
+                    }
+                    self.dtex = gl::create_shadow_map(s);
+                    gl::tex_parameter(gl::TEXTURE_COMPARE_MODE, 0);
+                    gl::tex_parameter(gl::TEXTURE_MIN_FILTER, gl::NEAREST);
+                    gl::tex_parameter(gl::TEXTURE_MAG_FILTER, gl::NEAREST);
+                    self.dsize = s;
+                }
+                gl::bind_framebuffer(self.scene.fbo);
+                gl::framebuffer_depth(self.dtex);
+                gl::framebuffer_ok()
+            } else {
+                ok
+            }
+        } else {
+            let mut d = self.depth;
+            let ok = Self::pic(&mut self.scene, w, h, Some(&mut d));
+            self.depth = d;
+            ok
+        };
         if !ok {
             return None;
         }
@@ -266,7 +394,7 @@ impl Post {
         gl::bind_texture(gl::TEXTURE_2D, src);
         gl::uniform1i(self.u[prog][0], 0);
         if self.u[prog][1] >= 0 {
-            gl::uniform4f(self.u[prog][1], px[0], px[1], 0.0, 0.0);
+            gl::uniformn(self.u[prog][1], &px); // a vec2: uniform4f would not set it
         }
         gl::draw_arrays(gl::TRIANGLES, 0, 3);
     }
@@ -293,6 +421,26 @@ impl Post {
             ok = ok && Self::pic(&mut self.levels[i], lw, lh, None);
         }
         let bloom = n > 0 && ok;
+        // depth of field: the blurred scene at half size
+        let dof = s.dof > 0.0 && self.dtex != 0 && Self::pic(&mut self.half, (w / 2).max(1), (h / 2).max(1), None);
+        let blur_px = s.dof * h as f32 / 1080.0;
+        let set_dof = |p: &Post, i: usize, on: bool| {
+            gl::active_texture(gl::TEXTURE2);
+            gl::bind_texture(gl::TEXTURE_2D, p.dtex);
+            gl::uniform1i(p.u[i][6], 2);
+            let k = 1.0 / p.dsize.max(1) as f32;
+            gl::uniform4f(p.u[i][7], s.dnear, s.dfar, w as f32 * k, h as f32 * k);
+            gl::uniform4f(p.u[i][8], s.focus, s.range, blur_px, if on { 1.0 } else { 0.0 });
+        };
+        if dof {
+            gl::disable(gl::BLEND);
+            gl::bind_framebuffer(self.half.fbo);
+            gl::viewport(0, 0, self.half.w, self.half.h);
+            gl::use_program(self.progs[DOF]);
+            set_dof(self, DOF, true);
+            self.pass(DOF, self.scene.tex, [1.0 / w as f32, 1.0 / h as f32]);
+            calls += 1;
+        }
         if bloom {
             // down: the bright part at half size, then each level half the last
             gl::disable(gl::BLEND);
@@ -335,6 +483,10 @@ impl Post {
         let fb = if s.bloom > 0.0 { s.bloom * (1.0 + 0.25 * (n as f32 - 1.0)) / n.max(1) as f32 } else { 0.0 };
         gl::uniform4f(self.u[FINAL][2], fb, s.exposure, if s.tonemap { 1.0 } else { 0.0 }, if bloom { 1.0 } else { 0.0 });
         gl::uniform4f(self.u[FINAL][3], s.vignette, s.vsoft, w as f32 / h.max(1) as f32, 0.0);
+        set_dof(self, FINAL, dof);
+        gl::active_texture(gl::TEXTURE3);
+        gl::bind_texture(gl::TEXTURE_2D, if dof { self.half.tex } else { self.scene.tex });
+        gl::uniform1i(self.u[FINAL][5], 3);
         gl::active_texture(gl::TEXTURE0);
         gl::bind_texture(gl::TEXTURE_2D, self.scene.tex);
         gl::uniform1i(self.u[FINAL][0], 0);
@@ -355,5 +507,15 @@ mod tests {
         assert_eq!(s.radius, 6);
         assert!(s.tonemap);
         assert_eq!(s.exposure, 1.2);
+        assert_eq!(s.dof, 0.0);
+    }
+
+    #[test]
+    fn depth_of_field_needs_a_depth_range() {
+        let base = [1.0, 0.0, 0.8, 0.2, 5.0, 0.0, 1.0, 0.0, 0.5];
+        let with = |t: [f32; 5]| { let mut v = base.to_vec(); v.extend_from_slice(&t); Settings::from_extras(&v).unwrap() };
+        let s = with([8.0, 40.0, 5.0, 0.5, 900.0]);
+        assert_eq!((s.dof, s.focus, s.range), (8.0, 40.0, 5.0));
+        assert_eq!(with([8.0, 40.0, 5.0, 0.0, 0.0]).dof, 0.0);
     }
 }

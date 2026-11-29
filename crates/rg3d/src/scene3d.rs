@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! rg.three("scene",  { background: "#87ceeb" | ["#top", "#bottom"], fog: [near, far] | { type: "exp" | "exp2", density, height, falloff }, fogColor,
-//!                      post: { bloom: true | { intensity, threshold, knee, radius }, tonemap: "aces", exposure, vignette: n | { amount, softness } },   // screen passes on a GL host (rg_gl post.rs)
+//!                      post: { bloom: true | { intensity, threshold, knee, radius }, tonemap: "aces", exposure, vignette: n | { amount, softness }, dof: { focus, range, blur } },   // screen passes on a GL host (rg_gl post.rs)
 //!                      ground: { y, color } })            // an endless floor at height y
 //!                      shadows: true | { size, res, depth, bias } | false
 //!                                     // the strongest sun casts shadows of the meshes drawn on the
@@ -1610,11 +1610,16 @@ pub struct Post {
     pub exposure: f64,
     pub vignette: f64,
     pub vsoft: f64,
+    /// depth of field: the largest circle of confusion in px at 1080 high (0: off)
+    pub dof: f64,
+    /// the distance in focus, and how far either side of it stays sharp
+    pub focus: f64,
+    pub range: f64,
 }
 
 impl Default for Post {
     fn default() -> Post {
-        Post { bloom: 0.0, threshold: 0.8, knee: 0.2, radius: 5.0, tonemap: false, exposure: 1.0, vignette: 0.0, vsoft: 0.5 }
+        Post { bloom: 0.0, threshold: 0.8, knee: 0.2, radius: 5.0, tonemap: false, exposure: 1.0, vignette: 0.0, vsoft: 0.5, dof: 0.0, focus: 20.0, range: 0.0 }
     }
 }
 
@@ -1646,23 +1651,33 @@ impl Post {
             }
             _ => {}
         }
+        if let d @ Json::Obj(_) = v.get("dof") {
+            p.dof = d.get("blur").as_num(8.0).clamp(0.0, 32.0);
+            p.focus = d.get("focus").as_num(20.0).max(0.0);
+            p.range = d.get("range").as_num(0.0).max(0.0);
+        }
         p
     }
 
     /// Nothing to do: the layer is drawn straight into the frame.
     pub fn off(&self) -> bool {
-        self.bloom <= 0.0 && !self.tonemap && self.vignette <= 0.0 && (self.exposure - 1.0).abs() < 1e-6
+        self.bloom <= 0.0 && !self.tonemap && self.vignette <= 0.0 && self.dof <= 0.0 && (self.exposure - 1.0).abs() < 1e-6
     }
 
     /// The 3D layer command's extra numbers: version 1, bloom intensity,
     /// threshold, knee, radius, tonemap, exposure, vignette, its softness;
+    /// with depth of field also its largest circle, focus, range and the
+    /// frame's depth range (near, far: how the depth buffer maps to distance);
     /// none when off.
-    pub fn extras(&self) -> Vec<f32> {
+    pub fn extras(&self, depth: (f64, f64)) -> Vec<f32> {
         if self.off() {
             return Vec::new();
         }
-        [1.0, self.bloom, self.threshold, self.knee, self.radius, if self.tonemap { 1.0 } else { 0.0 }, self.exposure, self.vignette, self.vsoft]
-            .iter().map(|&x| x as f32).collect()
+        let mut v = vec![1.0, self.bloom, self.threshold, self.knee, self.radius, if self.tonemap { 1.0 } else { 0.0 }, self.exposure, self.vignette, self.vsoft];
+        if self.dof > 0.0 && depth.0 > 0.0 && depth.1 > depth.0 {
+            v.extend_from_slice(&[self.dof, self.focus, self.range, depth.0, depth.1]);
+        }
+        v.iter().map(|&x| x as f32).collect()
     }
 }
 
@@ -2641,7 +2656,7 @@ impl Scene {
         if self.gl && self.globe.is_none() && self.planets.is_empty() && self.stars.is_empty() {
             self.render_gl(w, h, true);
             if self.unified {
-                out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras());
+                out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras(self.depth_range));
             }
             self.render_splats(out, w, h);
             return;
@@ -2708,7 +2723,7 @@ impl Scene {
         if self.gl && self.unified {
             // the objects in front of the sky, the globes and the stars, depth-tested
             self.render_gl(w, h, false);
-            out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras());
+            out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras(self.depth_range));
             self.render_splats(out, w, h);
             return;
         }
@@ -5677,13 +5692,24 @@ mod post_tests {
         assert!(Post::default().off());
         assert!(Post::from_json(&parse("false")).off());
         assert!(Post::from_json(&parse("{}")).off());
-        assert!(Post::default().extras().is_empty());
+        assert!(Post::default().extras((0.5, 100.0)).is_empty());
+    }
+
+    #[test]
+    fn depth_of_field_carries_the_depth_range() {
+        let p = Post::from_json(&parse(r#"{ "dof": { "focus": 40, "range": 5, "blur": 10 } }"#));
+        assert!(!p.off());
+        let x = p.extras((0.5, 900.0));
+        assert_eq!(x.len(), 14);
+        assert_eq!(&x[9..], &[10.0, 40.0, 5.0, 0.5, 900.0]);
+        // no depth range yet: the passes without it
+        assert_eq!(p.extras((0.0, 0.0)).len(), 9);
     }
 
     #[test]
     fn bloom_tonemap_and_vignette_go_to_the_layer_command() {
         let p = Post::from_json(&parse(r#"{ "bloom": { "intensity": 1.2, "threshold": 0.7 }, "tonemap": "aces", "exposure": 1.1, "vignette": 0.45 }"#));
-        let x = p.extras();
+        let x = p.extras((0.5, 100.0));
         assert_eq!(x.len(), 9);
         assert_eq!(x[0], 1.0);
         assert!((x[1] - 1.2).abs() < 1e-6 && (x[2] - 0.7).abs() < 1e-6 && x[5] == 1.0 && (x[7] - 0.45).abs() < 1e-6);
