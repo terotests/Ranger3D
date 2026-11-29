@@ -1231,7 +1231,7 @@ impl Renderer {
                     let mut frame_fbo = None;
                     if let Some(ps) = post {
                         let mut err = String::new();
-                        if let Some(f) = self.post.begin(v.width, v.height, ps.dof > 0.0, &mut err) {
+                        if let Some(f) = self.post.begin(v.width, v.height, ps.dof > 0.0 || ps.shafts > 0.0, &mut err) {
                             frame_fbo = Some(self.fbo);
                             self.fbo = f;
                         }

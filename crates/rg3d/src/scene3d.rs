@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! rg.three("scene",  { background: "#87ceeb" | ["#top", "#bottom"], fog: [near, far] | { type: "exp" | "exp2", density, height, falloff }, fogColor,
-//!                      post: { bloom: true | { intensity, threshold, knee, radius }, tonemap: "aces", exposure, vignette: n | { amount, softness }, dof: { focus, range, blur } },   // screen passes on a GL host (rg_gl post.rs)
+//!                      post: { bloom: true | { intensity, threshold, knee, radius }, tonemap: "aces", exposure, vignette: n | { amount, softness }, dof: { focus, range, blur }, shafts: n | { intensity, decay } },   // screen passes on a GL host (rg_gl post.rs)
 //!                      ground: { y, color } })            // an endless floor at height y
 //!                      shadows: true | { size, res, depth, bias } | false
 //!                                     // the strongest sun casts shadows of the meshes drawn on the
@@ -1655,11 +1655,15 @@ pub struct Post {
     /// the distance in focus, and how far either side of it stays sharp
     pub focus: f64,
     pub range: f64,
+    /// light shafts from the first directional light: intensity (0: off) and
+    /// how much weaker each step away from the pixel is (0.96)
+    pub shafts: f64,
+    pub decay: f64,
 }
 
 impl Default for Post {
     fn default() -> Post {
-        Post { bloom: 0.0, threshold: 0.8, knee: 0.2, radius: 5.0, tonemap: false, exposure: 1.0, vignette: 0.0, vsoft: 0.5, dof: 0.0, focus: 20.0, range: 0.0 }
+        Post { bloom: 0.0, threshold: 0.8, knee: 0.2, radius: 5.0, tonemap: false, exposure: 1.0, vignette: 0.0, vsoft: 0.5, dof: 0.0, focus: 20.0, range: 0.0, shafts: 0.0, decay: 0.96 }
     }
 }
 
@@ -1696,26 +1700,43 @@ impl Post {
             p.focus = d.get("focus").as_num(20.0).max(0.0);
             p.range = d.get("range").as_num(0.0).max(0.0);
         }
+        match v.get("shafts") {
+            Json::Bool(true) => p.shafts = 0.6,
+            Json::Num(n) => p.shafts = n.clamp(0.0, 8.0),
+            g @ Json::Obj(_) => {
+                p.shafts = g.get("intensity").as_num(0.6).clamp(0.0, 8.0);
+                p.decay = g.get("decay").as_num(0.96).clamp(0.5, 1.0);
+            }
+            _ => {}
+        }
         p
     }
 
     /// Nothing to do: the layer is drawn straight into the frame.
     pub fn off(&self) -> bool {
-        self.bloom <= 0.0 && !self.tonemap && self.vignette <= 0.0 && self.dof <= 0.0 && (self.exposure - 1.0).abs() < 1e-6
+        self.bloom <= 0.0 && !self.tonemap && self.vignette <= 0.0 && self.dof <= 0.0 && self.shafts <= 0.0 && (self.exposure - 1.0).abs() < 1e-6
     }
 
     /// The 3D layer command's extra numbers: version 1, bloom intensity,
     /// threshold, knee, radius, tonemap, exposure, vignette, its softness;
     /// with depth of field also its largest circle, focus, range and the
     /// frame's depth range (near, far: how the depth buffer maps to distance);
-    /// none when off.
-    pub fn extras(&self, depth: (f64, f64)) -> Vec<f32> {
+    /// with light shafts (and the sun on the screen's side: `sun` its place,
+    /// uv from the bottom left, how much it faces the eye 0..1, and colour)
+    /// also their intensity, the sun's place, colour and the decay; none when off.
+    pub fn extras(&self, depth: (f64, f64), sun: Option<([f64; 2], f64, V3)>) -> Vec<f32> {
         if self.off() {
             return Vec::new();
         }
         let mut v = vec![1.0, self.bloom, self.threshold, self.knee, self.radius, if self.tonemap { 1.0 } else { 0.0 }, self.exposure, self.vignette, self.vsoft];
-        if self.dof > 0.0 && depth.0 > 0.0 && depth.1 > depth.0 {
-            v.extend_from_slice(&[self.dof, self.focus, self.range, depth.0, depth.1]);
+        let ranged = depth.0 > 0.0 && depth.1 > depth.0;
+        let sun = sun.filter(|_| self.shafts > 0.0);
+        if (self.dof > 0.0 && ranged) || sun.is_some() {
+            let dof = if ranged { self.dof } else { 0.0 };
+            v.extend_from_slice(&[dof, self.focus, self.range, depth.0, depth.1]);
+        }
+        if let Some((uv, k, c)) = sun {
+            v.extend_from_slice(&[self.shafts * k, uv[0], uv[1], c[0], c[1], c[2], self.decay]);
         }
         v.iter().map(|&x| x as f32).collect()
     }
@@ -2699,7 +2720,7 @@ impl Scene {
         if self.gl && self.globe.is_none() && self.planets.is_empty() && self.stars.is_empty() {
             self.render_gl(w, h, true);
             if self.unified {
-                out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras(self.depth_range));
+                out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras(self.depth_range, self.sun_screen(w, h)));
             }
             self.render_splats(out, w, h);
             return;
@@ -2766,7 +2787,7 @@ impl Scene {
         if self.gl && self.unified {
             // the objects in front of the sky, the globes and the stars, depth-tested
             self.render_gl(w, h, false);
-            out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras(self.depth_range));
+            out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras(self.depth_range, self.sun_screen(w, h)));
             self.render_splats(out, w, h);
             return;
         }
@@ -3234,6 +3255,24 @@ impl Scene {
         let (cam, r, u, f) = self.rig();
         let focal = (h / 2.0) / (self.fov.to_radians() / 2.0).tan();
         (cam, r, u, f, focal, w / 2.0, h / 2.0)
+    }
+
+    /// The first directional light (the sun) on the screen for light shafts:
+    /// its place (uv, 0..1 from the bottom left), how much it is in front
+    /// (0 at the side, 1 ahead) and its colour; None behind the eye.
+    fn sun_screen(&self, w: f64, h: f64) -> Option<([f64; 2], f64, V3)> {
+        if self.post.shafts <= 0.0 || w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let (way, col) = self.sun_of_light?;
+        let (_, r, u, f, focal, cx, cy) = self.view_basis(w, h);
+        let z = dot(way, f);
+        if z <= 0.02 {
+            return None;
+        }
+        let x = cx + dot(way, r) / z * focal;
+        let y = cy - dot(way, u) / z * focal;
+        Some(([x / w, 1.0 - y / h], ((z - 0.02) / 0.3).clamp(0.0, 1.0), col))
     }
 
     /// The game camera (the VR rig): position, right, up, forward.
@@ -5773,24 +5812,41 @@ mod post_tests {
         assert!(Post::default().off());
         assert!(Post::from_json(&parse("false")).off());
         assert!(Post::from_json(&parse("{}")).off());
-        assert!(Post::default().extras((0.5, 100.0)).is_empty());
+        assert!(Post::default().extras((0.5, 100.0), None).is_empty());
+    }
+
+    #[test]
+    fn light_shafts_carry_the_suns_place_on_the_screen() {
+        let mut sc = Scene::new();
+        sc.command("scene", &parse(r#"{ "post": { "shafts": { "intensity": 0.8, "decay": 0.9 } } }"#));
+        sc.command("camera", &parse(r#"{ "x": 0, "y": 0, "z": 0, "lookAt": [0, 0, -1] }"#));
+        sc.command("light", &parse(r##"{ "id": "sun", "type": "directional", "x": 0, "y": 0, "z": -1, "color": "#ffffff" }"##));
+        let (uv, k, c) = sc.sun_screen(400.0, 200.0).unwrap();
+        assert!((uv[0] - 0.5).abs() < 1e-9 && (uv[1] - 0.5).abs() < 1e-9 && k == 1.0 && c == [1.0; 3]);
+        let x = sc.post.extras((0.0, 0.0), Some((uv, k, c)));
+        assert_eq!(x.len(), 21);
+        assert_eq!(x[9], 0.0, "no depth of field");
+        assert_eq!(&x[14..17], &[0.8, 0.5, 0.5]);
+        // the sun behind the eye: no shafts
+        sc.command("light", &parse(r##"{ "id": "sun", "type": "directional", "x": 0, "y": 0, "z": 1 }"##));
+        assert!(sc.sun_screen(400.0, 200.0).is_none());
     }
 
     #[test]
     fn depth_of_field_carries_the_depth_range() {
         let p = Post::from_json(&parse(r#"{ "dof": { "focus": 40, "range": 5, "blur": 10 } }"#));
         assert!(!p.off());
-        let x = p.extras((0.5, 900.0));
+        let x = p.extras((0.5, 900.0), None);
         assert_eq!(x.len(), 14);
         assert_eq!(&x[9..], &[10.0, 40.0, 5.0, 0.5, 900.0]);
         // no depth range yet: the passes without it
-        assert_eq!(p.extras((0.0, 0.0)).len(), 9);
+        assert_eq!(p.extras((0.0, 0.0), None).len(), 9);
     }
 
     #[test]
     fn bloom_tonemap_and_vignette_go_to_the_layer_command() {
         let p = Post::from_json(&parse(r#"{ "bloom": { "intensity": 1.2, "threshold": 0.7 }, "tonemap": "aces", "exposure": 1.1, "vignette": 0.45 }"#));
-        let x = p.extras((0.5, 100.0));
+        let x = p.extras((0.5, 100.0), None);
         assert_eq!(x.len(), 9);
         assert_eq!(x[0], 1.0);
         assert!((x[1] - 1.2).abs() < 1e-6 && (x[2] - 0.7).abs() < 1e-6 && x[5] == 1.0 && (x[7] - 0.45).abs() < 1e-6);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The screen passes after the 3D layer (rg.three("scene", { post }),
-//! rg3d scene3d.rs `Post`): depth of field, bloom, exposure, ACES tone
-//! mapping and a vignette.
+//! rg3d scene3d.rs `Post`): depth of field, light shafts, bloom, exposure,
+//! ACES tone mapping and a vignette.
 //!
 //! With any of them on, the 3D layer is drawn into a picture of its own the
 //! size of the surface (cleared see-through, with its own depth) instead of
@@ -21,6 +21,12 @@
 //! so a blurred background does not spread over a sharp tower), and the
 //! final pass mixes it in by the pixel's circle, or by a nearer blurred
 //! thing's that reaches over it.
+//!
+//! Light shafts read the same depth: a half-size pass walks 48 steps from
+//! each pixel towards the sun's place on the screen and adds up where the
+//! sky shows (depth at its far end), brighter nearer the sun, each step
+//! weaker by `decay`; the final pass adds it in the sun's colour. Towers in
+//! front of the sun leave dark rays between the bright ones.
 //!
 //! The 2D drawn before the layer stays under it and the 2D after it on top,
 //! untouched. Every bloom level is half the one before, so the chain costs
@@ -78,6 +84,28 @@ void main() {
     ws += w;
   }
   o = sum / ws;
+}";
+
+/// Light shafts at half size: the sky (depth at its far end) towards the
+/// sun, brighter nearer it, each step `decay` times the last.
+const SHAFT_FS: &str = "
+uniform vec4 sh;   // the sun's place (uv), decay, aspect
+in vec2 t;
+out vec4 o;
+void main() {
+  vec2 d = (sh.xy - t) * (0.95 / 48.0);
+  vec2 u = t;
+  float w = 1.0, sum = 0.0;
+  for (int i = 0; i < 48; i++) {
+    u += d;
+    if (u.x < 0.0 || u.y < 0.0 || u.x > 1.0 || u.y > 1.0) break;
+    float sky = step(0.99999, texture(dep, u * dr.zw).r);
+    float r = length((u - sh.xy) * vec2(sh.w, 1.0));
+    float near = max(1.0 - r / 0.45, 0.0);
+    sum += sky * near * near * near * w;
+    w *= sh.z;
+  }
+  o = vec4(vec3(sum / 16.0), 1.0);
 }";
 
 /// The scene's bright part at half size: four taps (a box over 4×4 texels by
@@ -142,6 +170,8 @@ const FINAL_FS: &str = "
 uniform sampler2D tex;
 uniform sampler2D glow;
 uniform sampler2D blurred;
+uniform sampler2D shafts;
+uniform vec4 shc;  // the shafts' colour times intensity, on (1)
 uniform vec4 k;    // bloom intensity, exposure, tonemap (1), bloom on (1)
 uniform vec4 vg;   // vignette amount, softness, aspect, 0
 in vec2 t;
@@ -171,6 +201,11 @@ void main() {
     c = aces(u) * a;
   }
   c += b;
+  if (shc.w > 0.5) {
+    vec3 r = texture(shafts, t).rgb * shc.rgb;
+    c += r;
+    b += r;
+  }
   // the glow spreads over see-through pixels too
   a = clamp(max(a, max(b.r, max(b.g, b.b))), 0.0, 1.0);
   if (vg.x > 0.0) {
@@ -203,6 +238,12 @@ pub struct Settings {
     /// the depth's near and far ends (scene3d.rs `depth_range`)
     pub dnear: f32,
     pub dfar: f32,
+    /// light shafts: intensity (0: off), the sun's place on the screen (uv,
+    /// 0..1 from the bottom left), its colour, the steps' decay
+    pub shafts: f32,
+    pub sun: [f32; 2],
+    pub sun_rgb: [f32; 3],
+    pub decay: f32,
 }
 
 impl Settings {
@@ -225,6 +266,10 @@ impl Settings {
             range: x.get(11).copied().unwrap_or(0.0).max(0.0),
             dnear: x.get(12).copied().unwrap_or(0.0),
             dfar: x.get(13).copied().unwrap_or(0.0),
+            shafts: if x.len() >= 21 { x[14].clamp(0.0, 8.0) } else { 0.0 },
+            sun: [x.get(15).copied().unwrap_or(0.5), x.get(16).copied().unwrap_or(0.5)],
+            sun_rgb: [x.get(17).copied().unwrap_or(1.0), x.get(18).copied().unwrap_or(1.0), x.get(19).copied().unwrap_or(1.0)],
+            decay: x.get(20).copied().unwrap_or(0.96).clamp(0.5, 1.0),
         })
     }
 }
@@ -239,9 +284,9 @@ struct Pic {
 
 #[derive(Default)]
 pub struct Post {
-    progs: [u32; 5],
-    // per program: tex, px, th / k, vg, glow, blurred, dep, dr, fc
-    u: [[i32; 9]; 5],
+    progs: [u32; 6],
+    // per program: tex, px, th / k, vg, glow, blurred, dep, dr, fc, shafts, sh, shc
+    u: [[i32; 12]; 6],
     failed: bool,
     scene: Pic,
     /// the picture's depth: a renderbuffer, or with depth of field a square
@@ -253,6 +298,8 @@ pub struct Post {
     levels: Vec<Pic>,
     /// the blurred scene, half size
     half: Pic,
+    /// the light shafts, half size
+    shaft: Pic,
 }
 
 const BRIGHT: usize = 0;
@@ -260,6 +307,7 @@ const DOWN: usize = 1;
 const UP: usize = 2;
 const FINAL: usize = 3;
 const DOF: usize = 4;
+const SHAFT: usize = 5;
 
 impl Post {
     pub fn new() -> Post {
@@ -274,7 +322,7 @@ impl Post {
             return false;
         }
         let head = "#version 300 es\nprecision highp float;\n";
-        for (i, fs) in [BRIGHT_FS, DOWN_FS, UP_FS, FINAL_FS, DOF_FS].iter().enumerate() {
+        for (i, fs) in [BRIGHT_FS, DOWN_FS, UP_FS, FINAL_FS, DOF_FS, SHAFT_FS].iter().enumerate() {
             let src = if i >= FINAL { format!("{}{}{}", head, DOF_LIB, fs) } else { fs.to_string() };
             let p = crate::program(VS, &src, err);
             if p == 0 {
@@ -283,9 +331,10 @@ impl Post {
             }
             self.progs[i] = p;
             let names = match i {
-                FINAL => ["tex", "glow", "k", "vg", "", "blurred", "dep", "dr", "fc"],
-                DOF => ["tex", "px", "", "", "", "", "dep", "dr", "fc"],
-                _ => ["tex", "px", "th", "", "", "", "", "", ""],
+                FINAL => ["tex", "glow", "k", "vg", "", "blurred", "dep", "dr", "fc", "shafts", "", "shc"],
+                DOF => ["tex", "px", "", "", "", "", "dep", "dr", "fc", "", "", ""],
+                SHAFT => ["", "", "", "", "", "", "dep", "dr", "fc", "", "sh", ""],
+                _ => ["tex", "px", "th", "", "", "", "", "", "", "", "", ""],
             };
             for (j, n) in names.iter().enumerate() {
                 self.u[i][j] = if n.is_empty() { -1 } else { gl::uniform_location(p, n) };
@@ -326,6 +375,7 @@ impl Post {
     /// Takes the layer's picture (w × h, the surface) into use, cleared
     /// see-through; returns its framebuffer, or None when it cannot be made
     /// (the layer is then drawn into the frame as without passes).
+    /// `dof`: a depth texture to sample (depth of field, light shafts).
     pub fn begin(&mut self, w: i32, h: i32, dof: bool, err: &mut String) -> Option<u32> {
         if w < 2 || h < 2 || !self.init(err) {
             return None;
@@ -441,6 +491,18 @@ impl Post {
             self.pass(DOF, self.scene.tex, [1.0 / w as f32, 1.0 / h as f32]);
             calls += 1;
         }
+        // light shafts: half size, from the depth
+        let shafts = s.shafts > 0.0 && self.dtex != 0 && Self::pic(&mut self.shaft, (w / 2).max(1), (h / 2).max(1), None);
+        if shafts {
+            gl::disable(gl::BLEND);
+            gl::bind_framebuffer(self.shaft.fbo);
+            gl::viewport(0, 0, self.shaft.w, self.shaft.h);
+            gl::use_program(self.progs[SHAFT]);
+            set_dof(self, SHAFT, false);
+            gl::uniform4f(self.u[SHAFT][10], s.sun[0], s.sun[1], s.decay, w as f32 / h.max(1) as f32);
+            gl::draw_arrays(gl::TRIANGLES, 0, 3);
+            calls += 1;
+        }
         if bloom {
             // down: the bright part at half size, then each level half the last
             gl::disable(gl::BLEND);
@@ -487,6 +549,11 @@ impl Post {
         gl::active_texture(gl::TEXTURE3);
         gl::bind_texture(gl::TEXTURE_2D, if dof { self.half.tex } else { self.scene.tex });
         gl::uniform1i(self.u[FINAL][5], 3);
+        gl::active_texture(gl::TEXTURE4);
+        gl::bind_texture(gl::TEXTURE_2D, if shafts { self.shaft.tex } else { self.scene.tex });
+        gl::uniform1i(self.u[FINAL][9], 4);
+        let k = s.shafts;
+        gl::uniform4f(self.u[FINAL][11], s.sun_rgb[0] * k, s.sun_rgb[1] * k, s.sun_rgb[2] * k, if shafts { 1.0 } else { 0.0 });
         gl::active_texture(gl::TEXTURE0);
         gl::bind_texture(gl::TEXTURE_2D, self.scene.tex);
         gl::uniform1i(self.u[FINAL][0], 0);
@@ -517,5 +584,14 @@ mod tests {
         let s = with([8.0, 40.0, 5.0, 0.5, 900.0]);
         assert_eq!((s.dof, s.focus, s.range), (8.0, 40.0, 5.0));
         assert_eq!(with([8.0, 40.0, 5.0, 0.0, 0.0]).dof, 0.0);
+    }
+
+    #[test]
+    fn light_shafts_follow_depth_of_field() {
+        let mut v = vec![1.0, 0.0, 0.8, 0.2, 5.0, 0.0, 1.0, 0.0, 0.5, 0.0, 20.0, 0.0, 0.5, 900.0];
+        assert_eq!(Settings::from_extras(&v).unwrap().shafts, 0.0);
+        v.extend_from_slice(&[0.6, 0.3, 0.8, 1.0, 0.9, 0.7, 0.95]);
+        let s = Settings::from_extras(&v).unwrap();
+        assert_eq!((s.shafts, s.sun, s.decay, s.dof), (0.6, [0.3, 0.8], 0.95, 0.0));
     }
 }
