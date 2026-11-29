@@ -1229,9 +1229,9 @@ impl Renderer {
                 Step::Tris { first, count, through, phong, clip, post } => {
                     // with screen passes the layer goes into a picture of its own first
                     let mut frame_fbo = None;
-                    if let Some(_) = post {
+                    if let Some(ps) = post {
                         let mut err = String::new();
-                        if let Some(f) = self.post.begin(v.width, v.height, &mut err) {
+                        if let Some(f) = self.post.begin(v.width, v.height, ps.dof > 0.0, &mut err) {
                             frame_fbo = Some(self.fbo);
                             self.fbo = f;
                         }
