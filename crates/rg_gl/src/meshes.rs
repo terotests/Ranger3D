@@ -13,7 +13,9 @@
 //! Smooth solid meshes come instead with their corners for the GPU
 //! (scene3d.rs `mgpu`): kept here in buffers of their own, sent again only
 //! when the engine gives a new version, and turned into each eye's view by
-//! `mesh/mesh_gpu.vs` (the back faces culled by GL).
+//! `mesh/mesh_gpu.vs` (the back faces culled by GL). A batch or a kept mesh with a
+//! picture (rg.three `texture`) has it bound as `rg_tex`, repeating, with
+//! mipmaps.
 //!
 //! Meshes drawn on the GPU (rg_shader gpu.rs, scene3d.rs `gdraws`): each
 //! mesh's corners go into a buffer once (let go when the engine lets the
@@ -35,11 +37,11 @@ use std::collections::HashMap;
 pub const STRIDE: usize = 27;
 
 /// Floats a corner kept on the GPU (scene3d.rs `GPU_STRIDE`): place, normal,
-/// colour, then 16 horizon bytes in four floats' bits.
-pub const GPU_STRIDE: usize = 13;
+/// colour, 16 horizon bytes in four floats' bits, then the place on the picture.
+pub const GPU_STRIDE: usize = 15;
 
 /// Floats of a kept mesh's view (scene3d.rs `GPU_VIEW`).
-pub const GPU_VIEW: usize = 60;
+pub const GPU_VIEW: usize = 61;
 
 /// mesh_gpu.vs's uniforms, each 3 floats of the view (the last 4: g_p, g_d, g_sun
 /// are set apart), in the view's order.
@@ -49,8 +51,9 @@ const GPU_U: [(&str, usize); 18] = [
 ];
 
 /// A mesh with its corners kept on the GPU: scene3d.rs `GpuMesh` (hook key,
-/// uniforms, the object's number, the corners' version, corners, triangles, view).
-pub type GpuMesh = (String, String, u64, u64, std::rc::Rc<Vec<f32>>, std::rc::Rc<Vec<u32>>, [f32; GPU_VIEW]);
+/// uniforms, the object's number, the corners' version, corners, triangles, view,
+/// the picture's path, "" none).
+pub type GpuMesh = (String, String, u64, u64, std::rc::Rc<Vec<f32>>, std::rc::Rc<Vec<u32>>, [f32; GPU_VIEW], String);
 
 /// One kept mesh's buffers.
 struct Kept {
@@ -80,7 +83,7 @@ struct Prog {
     textured: i32,
     env: Vec<i32>,
     u: HashMap<String, i32>,
-    /// mesh_gpu.vs's view: GPU_U's, then g_p, g_d, g_sun
+    /// mesh_gpu.vs's view: GPU_U's, then g_p, g_d, g_sun, g_uvk
     g: Vec<i32>,
 }
 
@@ -332,7 +335,7 @@ impl Meshes {
                     for (name, _) in ENV.iter() {
                         env.push(gl::uniform_location(id, name));
                     }
-                    let g = GPU_U[..17].iter().map(|(n, _)| *n).chain(["g_p", "g_d", "g_sun"]).map(|n| gl::uniform_location(id, n)).collect();
+                    let g = GPU_U[..17].iter().map(|(n, _)| *n).chain(["g_p", "g_d", "g_sun", "g_uvk"]).map(|n| gl::uniform_location(id, n)).collect();
                     Some(Prog { id, xf: gl::uniform_location(id, "xf"), tex: gl::uniform_location(id, "rg_tex"), textured: gl::uniform_location(id, "rg_textured"), env, u: HashMap::new(), g })
                 }
                 Err(e) => {
@@ -346,17 +349,25 @@ impl Meshes {
     }
 
     /// Sets a program's shared and own uniforms; returns its id and its view's locations.
-    fn use_prog(&mut self, key: &str, gpu: bool, uniforms: &str, xf: [f32; 4], env: &[f32], pic: Option<u32>) -> Option<(u32, Vec<i32>)> {
+    /// `pic`: the mesh's picture (its path and texture), bound as `rg_tex`.
+    fn use_prog(&mut self, key: &str, gpu: bool, uniforms: &str, xf: [f32; 4], env: &[f32], pic: Option<(&str, u32)>) -> Option<(u32, Vec<i32>)> {
         // the game's hook, else the engine's own
         let key = if self.prog(key, gpu).is_some() { key } else { "" };
         let p = self.prog(key, gpu)?;
-        let (id, xfl, g, texl, texdl) = (p.id, p.xf, p.g.clone(), p.tex, p.textured);
+        let (id, xfl, texl, texdl, g) = (p.id, p.xf, p.tex, p.textured, p.g.clone());
         let locs = p.env.clone();
         gl::use_program(id);
         gl::uniform4f(xfl, xf[0], xf[1], xf[2], xf[3]);
-        if let Some(t) = pic {
+        if let Some((path, t)) = pic {
             gl::active_texture(gl::TEXTURE0);
             gl::bind_texture(gl::TEXTURE_2D, t);
+            if self.prepared.get(path) != Some(&t) {
+                gl::tex_parameter(gl::TEXTURE_WRAP_S, gl::REPEAT);
+                gl::tex_parameter(gl::TEXTURE_WRAP_T, gl::REPEAT);
+                gl::tex_parameter(gl::TEXTURE_MIN_FILTER, gl::LINEAR_MIPMAP_LINEAR);
+                gl::generate_mipmap(gl::TEXTURE_2D);
+                self.prepared.insert(path.to_string(), t);
+            }
             gl::uniform1i(texl, 0);
         }
         gl::uniform1f(texdl, if pic.is_some() { 1.0 } else { 0.0 });
@@ -378,7 +389,7 @@ impl Meshes {
 
     /// The kept meshes: their buffers sent where the version is new, each drawn
     /// in this view with its back faces culled. Returns the draw calls.
-    fn draw_gpu(&mut self, xf: [f32; 4], env: &[f32]) -> u32 {
+    fn draw_gpu(&mut self, xf: [f32; 4], env: &[f32], pics: &HashMap<String, u32>) -> u32 {
         self.draws += 1;
         self.sent = 0;
         let gpu = std::mem::take(&mut self.gpu);
@@ -387,7 +398,7 @@ impl Meshes {
         // backwards); the screen's y goes down, then xf: anticlockwise in clip
         // space when xf turns one of the two round
         gl::cull_back(xf[0] * xf[1] < 0.0);
-        for (key, uniforms, id, version, verts, idx, view) in gpu.iter() {
+        for (key, uniforms, id, version, verts, idx, view, pic) in gpu.iter() {
             let corners = verts.len() / GPU_STRIDE;
             if corners < 3 || idx.len() < 3 {
                 continue;
@@ -403,11 +414,13 @@ impl Meshes {
                 gl::bind_vertex_array(vao);
                 let vbo = gl::create_buffer();
                 gl::bind_buffer(gl::ARRAY_BUFFER, vbo);
-                // place | normal | colour | horizon bytes (four of four, 0..1)
-                for i in 0..7u32 {
+                // place | normal | colour | horizon bytes (four of four, 0..1) | place on the picture
+                for i in 0..8u32 {
                     gl::enable_attrib(i);
                     if i < 3 {
                         gl::attrib_pointer(i, 3, gl::FLOAT, false, (GPU_STRIDE * 4) as i32, i as usize * 12);
+                    } else if i == 7 {
+                        gl::attrib_pointer(i, 2, gl::FLOAT, false, (GPU_STRIDE * 4) as i32, 52);
                     } else {
                         gl::attrib_pointer(i, 4, gl::UNSIGNED_BYTE, true, (GPU_STRIDE * 4) as i32, 36 + (i as usize - 3) * 4);
                     }
@@ -432,13 +445,15 @@ impl Meshes {
                 k.idx = at;
             }
             let n = idx.len() as i32;
-            let Some((_, g)) = self.use_prog(key, true, uniforms, xf, env, None) else { continue };
+            let tex = if pic.is_empty() { None } else { pics.get(pic).map(|t| (pic.as_str(), *t)) };
+            let Some((_, g)) = self.use_prog(key, true, uniforms, xf, env, tex) else { continue };
             for ((_, at), l) in GPU_U[..17].iter().zip(g.iter()) {
                 gl::uniformn(*l, &view[*at..*at + 3]);
             }
             gl::uniform4f(g[17], view[12], view[13], view[14], 0.0);
             gl::uniformn(g[18], &view[15..17]);
             gl::uniform4f(g[19], view[32], view[33], view[34], view[35]);
+            gl::uniform1f(g[20], view[60]);
             gl::draw_elements(gl::TRIANGLES, n, 0);
             calls += 1;
         }
@@ -824,7 +839,7 @@ impl Meshes {
     /// The pictures this frame's batches use (each once).
     pub fn pictures(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for pic in self.batches.iter().map(|b| &b.4).chain(self.gdraws.iter().filter(|d| d.hook).flat_map(|d| [&d.texture, &d.normal_map])) {
+        for pic in self.batches.iter().map(|b| &b.4).chain(self.gpu.iter().map(|g| &g.7)).chain(self.gdraws.iter().filter(|d| d.hook).flat_map(|d| [&d.texture, &d.normal_map])) {
             if !pic.is_empty() && !out.contains(pic) {
                 out.push(pic.clone());
             }
@@ -980,7 +995,7 @@ impl Meshes {
                 if count == 0 {
                     continue;
                 }
-                let tex = self.picture(pic, pics);
+                let tex = if pic.is_empty() { None } else { pics.get(pic).map(|t| (pic.as_str(), *t)) };
                 if self.use_prog(key, false, uniforms, xf, &env, tex).is_none() {
                     continue;
                 }
@@ -991,7 +1006,7 @@ impl Meshes {
             self.batches = batches;
         }
         if !self.gpu.is_empty() {
-            calls += self.draw_gpu(xf, &env);
+            calls += self.draw_gpu(xf, &env, pics);
         }
         self.env = env;
         calls
@@ -1033,7 +1048,7 @@ mod tests {
         let mut m = Meshes::default();
         let verts = std::rc::Rc::new(vec![0.0f32; GPU_STRIDE * 3]);
         let idx = std::rc::Rc::new(vec![0u32, 1, 2]);
-        let mesh = |v: u64| ("".to_string(), "".to_string(), 7u64, v, verts.clone(), idx.clone(), [0f32; GPU_VIEW]);
+        let mesh = |v: u64| ("".to_string(), "".to_string(), 7u64, v, verts.clone(), idx.clone(), [0f32; GPU_VIEW], String::new());
         m.set_gpu(&[mesh(1)]);
         assert_eq!(m.draw([1.0; 4], &HashMap::new()), 1);
         assert_eq!(m.sent, GPU_STRIDE * 3);
@@ -1046,7 +1061,7 @@ mod tests {
         m.draw([1.0; 4], &HashMap::new());
         assert_eq!(m.sent, GPU_STRIDE * 3);
         // a triangle pointing past the corners: left out
-        m.set_gpu(&[("".into(), "".into(), 8, 1, verts.clone(), std::rc::Rc::new(vec![0, 1, 3]), [0f32; GPU_VIEW])]);
+        m.set_gpu(&[("".into(), "".into(), 8, 1, verts.clone(), std::rc::Rc::new(vec![0, 1, 3]), [0f32; GPU_VIEW], String::new())]);
         assert_eq!(m.draw([1.0; 4], &HashMap::new()), 0);
         // unused long enough: let go
         for _ in 0..KEEP_UNUSED + 2 {
