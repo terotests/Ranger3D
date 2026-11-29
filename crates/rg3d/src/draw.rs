@@ -204,10 +204,17 @@ impl DrawStream {
     /// The 3D scene's own layer (kind 9 as `layer3d`), also when all its
     /// faces are in the per-pixel lit `ptris` (scene3d.rs): then w is 1, and
     /// the host draws those first, at this layer; `soft`: the scene has
-    /// out-of-focus objects (`btris`), laid over this layer's solid faces (h is 1)
-    pub fn scene_layer3d(&mut self, from: usize, to: usize, phong: bool, soft: bool) {
+    /// out-of-focus objects (`btris`), laid over this layer's solid faces (h is 1).
+    /// `post`: the scene's screen passes (scene3d.rs `Post::extras`) as the
+    /// command's extra numbers, which a host without them skips.
+    pub fn scene_layer3d(&mut self, from: usize, to: usize, phong: bool, soft: bool, post: &[f32]) {
         if to > from || phong || soft {
             self.raw(9, from as f64, to as f64, if phong { 1.0 } else { 0.0 }, if soft { 1.0 } else { 0.0 }, [0.0; 3], None, &[]);
+            if !post.is_empty() {
+                let at = self.nums.len() - 1;
+                self.nums[at] = post.len() as f32;
+                self.nums.extend_from_slice(post);
+            }
         }
     }
 

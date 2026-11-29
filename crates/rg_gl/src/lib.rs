@@ -16,6 +16,7 @@ pub mod cloudnoise;
 pub mod clouds;
 pub mod gl;
 pub mod meshes;
+pub mod post;
 pub mod shaders;
 pub mod tess;
 
@@ -166,7 +167,7 @@ enum Step {
     Globes { from: usize, to: usize, clip: Clip },
     /// `phong`: the per-pixel lit meshes (`ptris`) first, in the same depth
     /// (`through`: where its see-through corners start, which leave the depth as it is)
-    Tris { first: i32, count: i32, through: i32, phong: bool, clip: Clip },
+    Tris { first: i32, count: i32, through: i32, phong: bool, clip: Clip, post: Option<post::Settings> },
 }
 
 struct Pic {
@@ -275,6 +276,8 @@ pub struct Renderer {
     /// out-of-focus objects: the host sets them (rg_engine scene3d.rs `btris`,
     /// `blurs`) before `render` or `render_eye`; laid over the scene's solid triangles
     pub blur: blur::Blur,
+    /// the screen passes after the 3D layer (bloom, tone mapping, vignette)
+    pub post: post::Post,
     /// a layer of clouds: the host sets it (rg_engine scene3d.rs `cloudv`) before
     /// `render` or `render_eye`; laid over the scene's solid triangles, after the blurs
     pub clouds: clouds::Clouds,
@@ -286,7 +289,7 @@ impl Default for Renderer {
     }
 }
 
-fn program(vs: &str, fs: &str, err: &mut String) -> u32 {
+pub(crate) fn program(vs: &str, fs: &str, err: &mut String) -> u32 {
     let p = gl::create_program();
     for (kind, src) in [(gl::VERTEX_SHADER, vs), (gl::FRAGMENT_SHADER, fs)] {
         let s = gl::create_shader(kind);
@@ -380,6 +383,7 @@ impl Renderer {
             panel_vbo: 0,
             meshes: meshes::Meshes::default(),
             blur: blur::Blur::default(),
+            post: post::Post::new(),
             clouds: clouds::Clouds::default(),
         }
     }
@@ -752,6 +756,7 @@ impl Renderer {
                 i = next;
                 continue;
             }
+            let extras = &nums[(i + HEADER).min(next)..next];
             i = next;
             if k == LAYER3D {
                 let (t0, t1) = (x.max(0.0) as usize / 6, (y.max(0.0) as usize / 6).min(tris.len() / 6));
@@ -764,7 +769,9 @@ impl Renderer {
                         if tris[m * 6 + 2] < 1.5 { lo = m + 1 } else { hi = m }
                     }
                     let through = lo;
-                    self.steps.push(Step::Tris { first: t0 as i32, count: t1.saturating_sub(t0) as i32, through: through as i32, phong, clip });
+                    // the screen passes (post.rs): not in a VR eye's port
+                    let post = if self.port.is_none() { post::Settings::from_extras(extras) } else { None };
+                    self.steps.push(Step::Tris { first: t0 as i32, count: t1.saturating_sub(t0) as i32, through: through as i32, phong, clip, post });
                 }
                 continue;
             }
@@ -1219,9 +1226,21 @@ impl Renderer {
                     gl::disable(gl::STENCIL_TEST);
                     self.calls += 2;
                 }
-                Step::Tris { first, count, through, phong, clip } => {
+                Step::Tris { first, count, through, phong, clip, post } => {
+                    // with screen passes the layer goes into a picture of its own first
+                    let mut frame_fbo = None;
+                    if let Some(_) = post {
+                        let mut err = String::new();
+                        if let Some(f) = self.post.begin(v.width, v.height, &mut err) {
+                            frame_fbo = Some(self.fbo);
+                            self.fbo = f;
+                        }
+                        if !err.is_empty() {
+                            self.error = err;
+                        }
+                    }
                     self.set_clip(clip);
-                    if depth_used {
+                    if depth_used && frame_fbo.is_none() {
                         // a second scene in one frame: its own depth
                         gl::depth_mask(true);
                         gl::clear(gl::DEPTH_BUFFER_BIT);
@@ -1289,6 +1308,11 @@ impl Renderer {
                             self.calls += self.clouds.lay();
                             gl::depth_mask(true);
                         }
+                    }
+                    if let (Some(f), Some(ps)) = (frame_fbo, post) {
+                        self.fbo = f;
+                        self.calls += self.post.finish(ps, f, *clip);
+                        self.set_viewport(v);
                     }
                     self.shape_state(xf, aa);
                     bound = 0;
