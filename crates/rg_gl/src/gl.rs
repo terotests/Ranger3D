@@ -14,6 +14,7 @@ pub const DYNAMIC_DRAW: u32 = 0x88E8;
 pub const TEXTURE_2D_ARRAY: u32 = 0x8C1A;
 pub const TEXTURE2: u32 = 0x84C2;
 pub const TEXTURE3: u32 = 0x84C3;
+pub const TEXTURE4: u32 = 0x84C4;
 pub const DEPTH_COMPONENT24: u32 = 0x81A6;
 pub const DEPTH_ATTACHMENT: u32 = 0x8D00;
 pub const TEXTURE_COMPARE_MODE: u32 = 0x884C;
