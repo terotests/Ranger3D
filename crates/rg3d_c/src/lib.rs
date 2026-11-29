@@ -9,11 +9,17 @@
 //!  r3d_set_scene(h, json, len)        the <scene3d> tree ({t, a, c})
 //!  r3d_patch(h, op, len, json, len)   an rg.three command
 //!  r3d_set_gl(h, 0|1)                 triangles for rg_gl / gl3d.js, or polygons in the stream
+//!  r3d_set_gpu(h, 0|1)                the whole frame for rg_gl (r3d_gl_frame)
 //!  r3d_frame(h, w, h, dt)             r3d_still(h, w, h)
 //!  r3d_draw_nums(h) / r3d_draw_nums_len(h)       the draw stream (f32, draw.rs)
 //!  r3d_draw_strings(h) / r3d_draw_strings_len(h) its string table, NUL-separated
 //!  r3d_tris(h) / r3d_tris_len(h)                 the triangles (f32)
 //!  r3d_pick(h, x, y) -> length of a JSON array, read with r3d_text(h)
+//!  r3d_gl_frame(h, wpx, hpx, dpr, r, g, b, a)   (wasm32) the last frame painted by
+//!                                     rg_gl into the page's WebGL2 canvas: 2D, the
+//!                                     triangles, GPU meshes, shadows, particles,
+//!                                     clouds; GL calls are imports of module "gl",
+//!                                     pictures and text of "rghost" (web/r3d.js)
 //! ```
 
 use rg3d::host::Host;
@@ -34,7 +40,7 @@ fn str_of<'a>(p: *const u8, n: usize) -> &'a str {
     std::str::from_utf8(b).unwrap_or("")
 }
 
-fn h<'a>(p: *mut Handle) -> &'a mut Handle {
+pub(crate) fn h<'a>(p: *mut Handle) -> &'a mut Handle {
     // SAFETY: p comes from r3d_new and is not used after r3d_drop
     unsafe { &mut *p }
 }
@@ -91,6 +97,15 @@ pub extern "C" fn r3d_set_gl(p: *mut Handle, on: i32) {
     h(p).host.gl = on != 0;
 }
 
+/// on: the frame is painted whole by rg_gl (r3d_gl_frame): the stream
+/// places the triangles, the scene graph's solid meshes are GPU draws
+/// (normal maps, the sun's shadow map), out-of-focus objects and mesh hooks
+/// on the GPU. Not for a host that draws `tris` itself (gl3d.js).
+#[no_mangle]
+pub extern "C" fn r3d_set_gpu(p: *mut Handle, on: i32) {
+    h(p).host.unified = on != 0;
+}
+
 fn after_frame(x: &mut Handle) {
     x.strings = x.host.draw.strings.join("\u{0}");
 }
@@ -132,6 +147,9 @@ pub extern "C" fn r3d_pick(p: *mut Handle, x: f64, y: f64) -> usize {
 
 #[no_mangle]
 pub extern "C" fn r3d_text(p: *mut Handle) -> *const u8 { h(p).text.as_ptr() }
+
+#[cfg(target_arch = "wasm32")]
+mod webgl;
 
 #[cfg(test)]
 mod tests {

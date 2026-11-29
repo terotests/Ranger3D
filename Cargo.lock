@@ -35,6 +35,7 @@ version = "0.1.0"
 dependencies = [
  "rg3d",
  "rg_core",
+ "rg_gl",
 ]
 
 [[package]]
