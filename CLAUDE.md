@@ -1,0 +1,6 @@
+# Ohjeet AI-avustajille
+
+- Tämä repo on julkinen. Tänne tulee vain moottorikoodia (3D, shaderit, yhteinen ydin), ei pelejä, ei yksityistä sisältöä (perhekuvat, nimet, kotien paikat), ei Solar Pilotin pelikoodia (se on yksityisessä SolarPilot-repossa).
+- RangerGames käyttää tätä `.deps/Ranger3D`:n kautta pinnattuna revisiona (`R3D_REV` RangerGamesin `scripts/setup.sh`:ssä). Muutoksen jälkeen RangerGamesiin tehdään PR, joka nostaa revision, ja RangerGamesin testit (`cargo test -p rg_engine`, `rg_cli test games`) ajetaan sitä vasten.
+- `crates/rg_core` pysyy Rangerin tiukassa Rust-osajoukossa: `scripts/check-ranger.sh`.
+- Puhelimen (Android, GLES 3) ja Questin build ei saa rikkoutua: `cargo check --target aarch64-linux-android -p rg_android` RangerGamesissa.
