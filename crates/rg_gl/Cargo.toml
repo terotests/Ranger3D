@@ -10,3 +10,7 @@ publish = false
 
 [dependencies]
 rg_shader = { path = "../rg_shader" }
+
+[features]
+# a desktop's GL ES: libEGL + libGLESv2 opened at run time (rg_cli shot)
+native = []

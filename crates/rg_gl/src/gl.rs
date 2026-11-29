@@ -155,6 +155,8 @@ mod sys {
         pub fn glDrawBuffers(n: i32, bufs: *const u32);
         pub fn glTexStorage3D(t: u32, levels: i32, ifmt: u32, w: i32, h: i32, d: i32);
         pub fn glTexStorage2D(t: u32, levels: i32, ifmt: u32, w: i32, h: i32);
+        pub fn glReadPixels(x: i32, y: i32, w: i32, h: i32, fmt: u32, ty: u32, px: *mut u8);
+        pub fn glFinish();
     }
     #[link(name = "EGL")]
     extern "C" {
@@ -162,7 +164,210 @@ mod sys {
     }
 }
 
-#[cfg(target_os = "android")]
+/// A desktop (feature "native": the CLI's rg-shot): libEGL and libGLESv2 are
+/// opened at run time (Mesa's llvmpipe on Linux, ANGLE on a Mac), so nothing
+/// is linked and a machine without them only fails when a frame is asked for.
+#[cfg(all(feature = "native", not(any(target_os = "android", target_arch = "wasm32"))))]
+#[allow(non_snake_case, clippy::missing_safety_doc)]
+pub mod sys {
+    use core::ffi::{c_char, c_void};
+    use std::sync::OnceLock;
+    extern "C" {
+        fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
+        fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    const RTLD_NOW: i32 = 2;
+    #[cfg(target_os = "macos")]
+    const RTLD_GLOBAL: i32 = 8;
+    #[cfg(not(target_os = "macos"))]
+    const RTLD_GLOBAL: i32 = 0x100;
+
+    struct Libs {
+        egl: usize,
+        gles: usize,
+    }
+    static LIBS: OnceLock<Result<Libs, String>> = OnceLock::new();
+
+    fn open(names: &[String]) -> Option<usize> {
+        for n in names {
+            let c = std::ffi::CString::new(n.as_str()).ok()?;
+            let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+            if !h.is_null() {
+                return Some(h as usize);
+            }
+        }
+        None
+    }
+
+    /// Where libEGL / libGLESv2 are looked for: RG_GLES_DIR first (a folder
+    /// holding both), then the system's (Linux) or a Chrome / Chromium /
+    /// Electron app's ANGLE (macOS).
+    fn candidates(lib: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+        if let Ok(d) = std::env::var("RG_GLES_DIR") {
+            out.push(format!("{}/{}.{}", d, lib, ext));
+        }
+        if cfg!(target_os = "macos") {
+            let home = std::env::var("HOME").unwrap_or_default();
+            for app in [
+                "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Libraries".to_string(),
+                format!("{}/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Libraries", home),
+                "/Applications/Chromium.app/Contents/Frameworks/Chromium Framework.framework/Versions/Current/Libraries".to_string(),
+                "/Applications/Visual Studio Code.app/Contents/Frameworks/Electron Framework.framework/Versions/Current/Libraries".to_string(),
+                "/opt/homebrew/lib".to_string(),
+                "/usr/local/lib".to_string(),
+            ] {
+                out.push(format!("{}/{}.dylib", app, lib));
+            }
+        } else {
+            let v = if lib == "libEGL" { "1" } else { "2" };
+            out.push(format!("{}.so.{}", lib, v));
+            out.push(format!("{}.so", lib));
+        }
+        out
+    }
+
+    /// Opens the libraries (once); the error names what was tried.
+    pub fn load() -> Result<(), String> {
+        let r = LIBS.get_or_init(|| {
+            // GLES first: ANGLE's libEGL finds the libGLESv2 already loaded
+            let gc = candidates("libGLESv2");
+            let gles = open(&gc).ok_or_else(|| format!("no libGLESv2 (tried {})", gc.join(", ")))?;
+            let ec = candidates("libEGL");
+            let egl = open(&ec).ok_or_else(|| format!("no libEGL (tried {})", ec.join(", ")))?;
+            Ok(Libs { egl, gles })
+        });
+        r.as_ref().map(|_| ()).map_err(|e| e.clone())
+    }
+
+    /// An EGL function (eglGetDisplay…) by name; null when missing.
+    pub fn egl_sym(name: &str) -> *const c_void {
+        let Some(Ok(l)) = LIBS.get() else { return core::ptr::null() };
+        let c = std::ffi::CString::new(name).unwrap();
+        unsafe { dlsym(l.egl as *mut c_void, c.as_ptr()) as *const c_void }
+    }
+
+    fn gl_sym(name: &str) -> *const c_void {
+        let Some(Ok(l)) = LIBS.get() else { return core::ptr::null() };
+        let c = std::ffi::CString::new(name).unwrap();
+        let p = unsafe { dlsym(l.gles as *mut c_void, c.as_ptr()) };
+        if !p.is_null() {
+            return p as *const c_void;
+        }
+        unsafe { eglGetProcAddress(c.as_ptr() as *const u8) }
+    }
+
+    pub unsafe fn eglGetProcAddress(name: *const u8) -> *const c_void {
+        type F = unsafe extern "C" fn(*const u8) -> *const c_void;
+        let f = egl_sym("eglGetProcAddress");
+        if f.is_null() {
+            return core::ptr::null();
+        }
+        core::mem::transmute::<*const c_void, F>(f)(name)
+    }
+
+    macro_rules! gl_dyn {
+        ($( fn $name:ident ( $($a:ident : $t:ty),* ) $(-> $r:ty)? ; )*) => {
+            struct Fns { $( $name: unsafe extern "C" fn($($t),*) $(-> $r)?, )* }
+            static FNS: OnceLock<Fns> = OnceLock::new();
+            /// Every GL function, after `load` and a current context; panics
+            /// with the missing function's name.
+            fn fns() -> &'static Fns {
+                FNS.get_or_init(|| Fns { $( $name: {
+                    let p = gl_sym(stringify!($name));
+                    assert!(!p.is_null(), concat!("GL function missing: ", stringify!($name)));
+                    unsafe { core::mem::transmute::<*const c_void, unsafe extern "C" fn($($t),*) $(-> $r)?>(p) }
+                }, )* })
+            }
+            $( pub unsafe fn $name($($a: $t),*) $(-> $r)? { (fns().$name)($($a),*) } )*
+        };
+    }
+    gl_dyn! {
+        fn glCreateShader(t: u32) -> u32;
+        fn glShaderSource(s: u32, n: i32, src: *const *const u8, len: *const i32);
+        fn glCompileShader(s: u32);
+        fn glGetShaderiv(s: u32, p: u32, out: *mut i32);
+        fn glGetShaderInfoLog(s: u32, max: i32, len: *mut i32, log: *mut u8);
+        fn glCreateProgram() -> u32;
+        fn glAttachShader(p: u32, s: u32);
+        fn glLinkProgram(p: u32);
+        fn glGetProgramiv(p: u32, q: u32, out: *mut i32);
+        fn glGetProgramInfoLog(p: u32, max: i32, len: *mut i32, log: *mut u8);
+        fn glGetUniformLocation(p: u32, name: *const u8) -> i32;
+        fn glUseProgram(p: u32);
+        fn glUniform1i(l: i32, v: i32);
+        fn glUniform1f(l: i32, v: f32);
+        fn glUniform4f(l: i32, a: f32, b: f32, c: f32, d: f32);
+        fn glUniform2f(l: i32, a: f32, b: f32);
+        fn glUniform3f(l: i32, a: f32, b: f32, c: f32);
+        fn glUniform4fv(l: i32, n: i32, v: *const f32);
+        fn glDeleteBuffers(n: i32, b: *const u32);
+        fn glDeleteVertexArrays(n: i32, a: *const u32);
+        fn glGenBuffers(n: i32, out: *mut u32);
+        fn glBindBuffer(t: u32, b: u32);
+        fn glBufferData(t: u32, size: isize, data: *const u8, usage: u32);
+        fn glGenVertexArrays(n: i32, out: *mut u32);
+        fn glBindVertexArray(a: u32);
+        fn glEnableVertexAttribArray(i: u32);
+        fn glVertexAttribPointer(i: u32, size: i32, t: u32, norm: u8, stride: i32, off: *const u8);
+        fn glDrawElements(mode: u32, count: i32, t: u32, off: *const u8);
+        fn glDrawArrays(mode: u32, first: i32, count: i32);
+        fn glDrawArraysInstanced(mode: u32, first: i32, count: i32, n: i32);
+        fn glVertexAttribDivisor(i: u32, d: u32);
+        fn glGenTextures(n: i32, out: *mut u32);
+        fn glDeleteTextures(n: i32, t: *const u32);
+        fn glBindTexture(t: u32, tex: u32);
+        fn glActiveTexture(u: u32);
+        fn glTexImage2D(t: u32, level: i32, ifmt: i32, w: i32, h: i32, border: i32, fmt: u32, ty: u32, px: *const u8);
+        fn glTexSubImage2D(t: u32, level: i32, x: i32, y: i32, w: i32, h: i32, fmt: u32, ty: u32, px: *const u8);
+        fn glTexParameteri(t: u32, p: u32, v: i32);
+        fn glPixelStorei(p: u32, v: i32);
+        fn glBindFramebuffer(t: u32, f: u32);
+        fn glViewport(x: i32, y: i32, w: i32, h: i32);
+        fn glScissor(x: i32, y: i32, w: i32, h: i32);
+        fn glEnable(c: u32);
+        fn glDisable(c: u32);
+        fn glFrontFace(m: u32);
+        fn glCullFace(m: u32);
+        fn glBlendFunc(s: u32, d: u32);
+        fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+        fn glClearDepthf(d: f32);
+        fn glClearStencil(s: i32);
+        fn glClear(m: u32);
+        fn glColorMask(r: u8, g: u8, b: u8, a: u8);
+        fn glDepthMask(f: u8);
+        fn glDepthFunc(f: u32);
+        fn glStencilFunc(f: u32, r: i32, m: u32);
+        fn glStencilOp(a: u32, b: u32, c: u32);
+        fn glStencilOpSeparate(face: u32, a: u32, b: u32, c: u32);
+        fn glStencilMask(m: u32);
+        fn glGetError() -> u32;
+        fn glGenFramebuffers(n: i32, out: *mut u32);
+        fn glDeleteFramebuffers(n: i32, f: *const u32);
+        fn glFramebufferTexture2D(t: u32, att: u32, tt: u32, tex: u32, level: i32);
+        fn glGenRenderbuffers(n: i32, out: *mut u32);
+        fn glDeleteRenderbuffers(n: i32, r: *const u32);
+        fn glBindRenderbuffer(t: u32, r: u32);
+        fn glRenderbufferStorage(t: u32, fmt: u32, w: i32, h: i32);
+        fn glFramebufferRenderbuffer(t: u32, att: u32, rt: u32, r: u32);
+        fn glCheckFramebufferStatus(t: u32) -> u32;
+        fn glGetString(name: u32) -> *const u8;
+        fn glGetIntegerv(name: u32, out: *mut i32);
+        fn glInvalidateFramebuffer(t: u32, n: i32, att: *const u32);
+        fn glTexImage3D(t: u32, level: i32, ifmt: i32, w: i32, h: i32, d: i32, border: i32, fmt: u32, ty: u32, px: *const u8);
+        fn glGenerateMipmap(t: u32);
+        fn glDrawBuffers(n: i32, bufs: *const u32);
+        fn glTexStorage3D(t: u32, levels: i32, ifmt: u32, w: i32, h: i32, d: i32);
+        fn glTexStorage2D(t: u32, levels: i32, ifmt: u32, w: i32, h: i32);
+        fn glReadPixels(x: i32, y: i32, w: i32, h: i32, fmt: u32, ty: u32, px: *mut u8);
+        fn glFinish();
+        fn glRenderbufferStorageMultisample(t: u32, samples: i32, fmt: u32, w: i32, h: i32);
+        fn glBlitFramebuffer(x0: i32, y0: i32, x1: i32, y1: i32, dx0: i32, dy0: i32, dx1: i32, dy1: i32, mask: u32, filter: u32);
+    }
+}
+
+#[cfg(any(target_os = "android", all(feature = "native", not(target_arch = "wasm32"))))]
 mod api {
     use super::sys::*;
     pub fn create_shader(t: u32) -> u32 { unsafe { glCreateShader(t) } }
@@ -473,6 +678,17 @@ mod api {
             unsafe { glInvalidateFramebuffer(super::FRAMEBUFFER, n as i32, a.as_ptr()) }
         }
     }
+    /// the bound framebuffer's pixels, RGBA row by row from the bottom
+    pub fn read_pixels(w: i32, h: i32) -> Vec<u8> {
+        let mut px = vec![0u8; (w.max(0) * h.max(0) * 4) as usize];
+        unsafe {
+            glPixelStorei(0x0D05, 1); // PACK_ALIGNMENT
+            glReadPixels(0, 0, w, h, super::RGBA, super::UNSIGNED_BYTE, px.as_mut_ptr());
+        }
+        px
+    }
+    /// waits until the GPU has done everything asked of it (frame timing)
+    pub fn finish() { unsafe { glFinish() } }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -647,7 +863,7 @@ mod api {
 }
 
 /// No GL here (tests, a desktop cargo check): every call does nothing.
-#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32", feature = "native")))]
 #[allow(unused_variables)]
 mod api {
     pub fn create_shader(t: u32) -> u32 { 1 }
@@ -727,6 +943,8 @@ mod api {
     pub fn framebuffer_texture_at(i: u32, tex: u32) {}
     pub fn draw_buffers(n: u32) {}
     pub fn invalidate(color: bool, depth: bool) {}
+    pub fn read_pixels(w: i32, h: i32) -> Vec<u8> { vec![0; (w.max(0) * h.max(0) * 4) as usize] }
+    pub fn finish() {}
 }
 
 pub use api::*;
