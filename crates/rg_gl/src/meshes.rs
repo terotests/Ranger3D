@@ -589,7 +589,7 @@ impl Meshes {
                 }
                 gl::uniform4f(fr[3], genv[9], genv[10], genv[11], 0.0);
                 gl::uniform4f(fr[4], genv[12], genv[13], 0.0, 0.0);
-                gl::uniform4f(fr[5], genv[14], genv[15], genv[16], 0.0);
+                gl::uniform4f(fr[5], genv[14], genv[15], genv[16], genv[22]);
                 gl::uniformn(fr[6], &genv[17..20]);
                 if nl > 0 {
                     gl::uniform4fv(fr[7], &genv[GHEAD..GHEAD + nl * GLIGHT]);
@@ -801,7 +801,7 @@ impl Meshes {
                     }
                     gl::uniform4f(u[4], genv[9], genv[10], genv[11], 0.0);
                     gl::uniform4f(u[5], genv[12], genv[13], 0.0, 0.0);
-                    gl::uniform4f(u[6], genv[14], genv[15], genv[16], 0.0);
+                    gl::uniform4f(u[6], genv[14], genv[15], genv[16], genv[22]);
                     gl::uniformn(u[7], &genv[17..20]);
                     if nl > 0 {
                         gl::uniform4fv(u[8], &genv[GHEAD..GHEAD + nl * GLIGHT]);

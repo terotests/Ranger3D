@@ -6,7 +6,7 @@
 //! Raspberry Pi. A game drives it with `rg.three(op, args)`:
 //!
 //! ```text
-//! rg.three("scene",  { background: "#87ceeb" | ["#top", "#bottom"], fog: [near, far], fogColor,
+//! rg.three("scene",  { background: "#87ceeb" | ["#top", "#bottom"], fog: [near, far] | { type: "exp" | "exp2", density, height, falloff }, fogColor,
 //!                      ground: { y, color } })            // an endless floor at height y
 //!                      shadows: true | { size, res, depth, bias } | false
 //!                                     // the strongest sun casts shadows of the meshes drawn on the
@@ -1522,6 +1522,77 @@ pub fn caustic_net(u: f64, v: f64, t: f64) -> f64 {
     c.powi(8).min(1.0)
 }
 
+/// The scene's air (rg.three("scene", { fog })): linear between near and far
+/// (`fog: [near, far]` or a number: far, near at 0.3 of it), or exponential
+/// by distance (`fog: { type: "exp" | "exp2", density, height, falloff }`),
+/// thinning upwards from `height` by e every 1/falloff units when falloff > 0
+/// (a valley's haze between the towers, clear above). shaders/lib/fog.glsl
+/// works the same per pixel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fog {
+    /// 1 linear, 2 exp, 3 exp2
+    pub mode: u8,
+    /// linear: near; exp: density
+    pub a: f64,
+    /// linear: far; exp: the height the air thins from
+    pub b: f64,
+    /// how fast it thins upwards (1/units), 0: the same at every height
+    pub falloff: f64,
+}
+
+impl Fog {
+    pub fn from_json(v: &Json) -> Option<Fog> {
+        match v {
+            Json::Arr(x) if x.len() >= 2 => {
+                let (n, f) = (x[0].as_num(10.0), x[1].as_num(50.0));
+                if f > n { Some(Fog { mode: 1, a: n, b: f, falloff: 0.0 }) } else { None }
+            }
+            Json::Num(n) if *n > 0.0 => Some(Fog { mode: 1, a: n * 0.3, b: *n, falloff: 0.0 }),
+            Json::Obj(_) => {
+                let t = v.get("type").as_str();
+                if t == "exp" || t == "exp2" {
+                    let d = v.get("density").as_num(0.02);
+                    if d <= 0.0 { return None; }
+                    Some(Fog { mode: if t == "exp" { 2 } else { 3 }, a: d, b: v.get("height").as_num(0.0), falloff: v.get("falloff").as_num(0.0).max(0.0) })
+                } else {
+                    let (n, f) = (v.get("near").as_num(10.0), v.get("far").as_num(50.0));
+                    if f > n { Some(Fog { mode: 1, a: n, b: f, falloff: 0.0 }) } else { None }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The share of the fog's colour (0…1) a point `dist` away at height `py`
+    /// takes, seen from height `ey`.
+    pub fn amount(&self, dist: f64, ey: f64, py: f64) -> f64 {
+        if self.mode == 1 {
+            return ((dist - self.a) / (self.b - self.a)).clamp(0.0, 1.0);
+        }
+        let mut od = self.a * dist.max(0.0);
+        if self.falloff > 0.0 {
+            let (x, y) = (self.falloff * (ey - self.b), self.falloff * (py - self.b));
+            let d = y - x;
+            od *= if d.abs() < 1e-4 { (-x).exp() } else { ((-x).exp() - (-y).exp()) / d };
+        }
+        if self.mode == 2 { 1.0 - (-od).exp() } else { 1.0 - (-od * od).exp() }
+    }
+
+    /// How far the fog hides everything (the endless floor's reach).
+    pub fn reach(&self) -> f64 {
+        match self.mode {
+            1 => self.b,
+            2 => 4.6 / self.a,
+            _ => 2.15 / self.a,
+        }
+    }
+
+    /// rg_fog for the shaders: mode, a, b, falloff.
+    pub fn uniform(&self) -> [f64; 4] {
+        [self.mode as f64, self.a, self.b, self.falloff]
+    }
+}
+
 pub struct Scene {
     pub active: bool,
     pub water: Option<Water>,
@@ -1532,7 +1603,7 @@ pub struct Scene {
     objs: Vec<Obj>,
     lights: Vec<Light>,
     sky: Option<(V3, V3)>,
-    fog: Option<(f64, f64)>,
+    fog: Option<Fog>,
     fog_color: V3,
     /// `shadows`: size, res, depth, bias (None: none)
     shadow: Option<[f64; 4]>,
@@ -1913,12 +1984,8 @@ impl Scene {
                     self.sky = Some((c, c));
                 }
                 let fog = a.get("fog");
-                if let Json::Arr(v) = &fog {
-                    if v.len() >= 2 {
-                        self.fog = Some((v[0].as_num(10.0), v[1].as_num(50.0)));
-                    }
-                } else if let Json::Num(n) = fog {
-                    self.fog = if n > 0.0 { Some((n * 0.3, n)) } else { None };
+                if !fog.is_null() {
+                    self.fog = Fog::from_json(&fog);
                 }
                 match a.get("shadows") {
                     Json::Bool(true) => self.shadow = Some([30.0, 1024.0, 80.0, 0.002]),
@@ -2354,8 +2421,8 @@ impl Scene {
             return 1.0 - (-(w.absorb[1] + w.scatter) * dist.max(0.0)).exp();
         }
         match self.fog {
-            Some((near, far)) if far > near => ((dist - near) / (far - near)).clamp(0.0, 1.0),
-            _ => 0.0,
+            Some(f) => { let e = self.fog_eye.get()[1]; f.amount(dist, e, e) }
+            None => 0.0,
         }
     }
 
@@ -2366,7 +2433,13 @@ impl Scene {
         let dist = dot(d, d).sqrt();
         match &self.water {
             Some(w) => w.seen(c, dist, e[1], if dist > 1e-9 { mul(d, 1.0 / dist) } else { [0.0, 0.0, -1.0] }),
-            None => self.fogged(c, dist),
+            None => match self.fog {
+                Some(f) => {
+                    let k = f.amount(dist, e[1], p[1]);
+                    add(mul(c, 1.0 - k), mul(self.fog_color, k))
+                }
+                None => c,
+            },
         }
     }
 
@@ -2377,11 +2450,12 @@ impl Scene {
             return w.seen(c, dist, e[1], [0.0, 0.0, -1.0]);
         }
         match self.fog {
-            Some((near, far)) if far > near => {
-                let k = ((dist - near) / (far - near)).clamp(0.0, 1.0);
+            Some(f) => {
+                let e = self.fog_eye.get()[1];
+                let k = f.amount(dist, e, e);
                 add(mul(c, 1.0 - k), mul(self.fog_color, k))
             }
-            _ => c,
+            None => c,
         }
     }
 
@@ -2588,7 +2662,7 @@ impl Scene {
 
         // the endless floor: a big square under the camera, fogged in bands
         if let Some((gy, gc)) = self.ground {
-            let reach = self.fog.map(|f| f.1).unwrap_or(200.0).max(20.0);
+            let reach = self.fog.map(|f| f.reach()).unwrap_or(200.0).max(20.0);
             let bands = if self.fog.is_some() { 6 } else { 1 };
             let cx = cam[0];
             let cz = cam[2];
@@ -3233,13 +3307,14 @@ impl Scene {
         v.extend_from_slice(&u);
         v.extend_from_slice(&f);
         v.extend_from_slice(&[focal, cx, cy, dn, df]);
-        match self.fog {
-            Some((near, far)) => v.extend_from_slice(&[1.0, near, far]),
-            None => v.extend_from_slice(&[0.0, 0.0, 0.0]),
-        }
+        let fog = self.fog.map(|f| f.uniform()).unwrap_or([0.0; 4]);
+        v.extend_from_slice(&fog[..3]);
         v.extend_from_slice(&self.fog_color);
         let nl = self.lights.len().min(GLIGHTS);
         v.push(nl as f64);
+        // [21] particles (set later), [22] the fog's thinning upwards (rg_fog.w)
+        v.push(0.0);
+        v.push(fog[3]);
         // [21] where particles go (set later); [24..36] the shadow map: res, half
         // size, half depth, middle (from the eye), the way to the sun, its number,
         // bias, the light's index
@@ -3449,7 +3524,7 @@ impl Scene {
             }
         };
         if let Some((gy, gc)) = self.ground {
-            let reach = self.fog.map(|f| f.1).unwrap_or(200.0).max(20.0);
+            let reach = self.fog.map(|f| f.reach()).unwrap_or(200.0).max(20.0);
             let bands = if self.fog.is_some() { 6 } else { 1 };
             let (cx, cz) = (cam[0], cam[2]);
             for b in (0..bands).rev() {
@@ -5458,5 +5533,57 @@ mod mesh_tests {
         // water: false ends it
         sc.command("scene", &rg_core::json::parse(r##"{ "water": false }"##));
         assert!(sc.water.is_none());
+    }
+}
+
+#[cfg(test)]
+mod fog_tests {
+    use super::*;
+    use rg_core::json::parse;
+
+    #[test]
+    fn the_old_forms_stay_linear() {
+        assert_eq!(Fog::from_json(&parse("[10, 50]")), Some(Fog { mode: 1, a: 10.0, b: 50.0, falloff: 0.0 }));
+        assert_eq!(Fog::from_json(&parse("100")), Some(Fog { mode: 1, a: 30.0, b: 100.0, falloff: 0.0 }));
+        assert_eq!(Fog::from_json(&parse("0")), None);
+        let f = Fog::from_json(&parse("[10, 50]")).unwrap();
+        assert_eq!(f.amount(30.0, 0.0, 0.0), 0.5);
+    }
+
+    #[test]
+    fn exp_fog_grows_with_distance_and_exp2_starts_softer() {
+        let e = Fog::from_json(&parse(r#"{"type":"exp","density":0.01}"#)).unwrap();
+        let e2 = Fog::from_json(&parse(r#"{"type":"exp2","density":0.01}"#)).unwrap();
+        assert!((e.amount(100.0, 0.0, 0.0) - (1.0 - (-1.0f64).exp())).abs() < 1e-12);
+        assert!(e.amount(50.0, 0.0, 0.0) < e.amount(100.0, 0.0, 0.0));
+        assert!(e2.amount(20.0, 0.0, 0.0) < e.amount(20.0, 0.0, 0.0), "exp2 keeps the near clear");
+        assert!(e.amount(e.reach(), 0.0, 0.0) > 0.98 && e2.amount(e2.reach(), 0.0, 0.0) > 0.98);
+    }
+
+    #[test]
+    fn height_fog_thins_upwards() {
+        let f = Fog::from_json(&parse(r#"{"type":"exp","density":0.02,"height":0,"falloff":0.05}"#)).unwrap();
+        // the same distance along the street and up to a roof
+        let low = f.amount(100.0, 2.0, 2.0);
+        let high = f.amount(100.0, 2.0, 100.0);
+        assert!(high < low * 0.6, "{} {}", low, high);
+        // level at the base height: as plain exp
+        let plain = Fog { falloff: 0.0, ..f };
+        assert!((f.amount(100.0, 0.0, 0.0) - plain.amount(100.0, 0.0, 0.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_gpu_gets_the_mode_and_the_thinning() {
+        let mut sc = Scene::new();
+        sc.command("scene", &parse(r##"{ "fog": { "type": "exp2", "density": 0.03, "height": 5, "falloff": 0.1 }, "fogColor": "#ff0000" }"##));
+        sc.command("camera", &parse(r#"{ "x": 0, "y": 0, "z": 10, "lookAt": [0, 0, 0] }"#));
+        sc.command("add", &parse(r##"{ "id": "b", "shape": "box", "color": "#ffffff" }"##));
+        sc.gl = true;
+        sc.mesh_ok = true;
+        sc.gpu_ok = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert!(sc.genv.len() > 22, "genv {}", sc.genv.len());
+        assert_eq!(&sc.genv[14..17], &[3.0, 0.03, 5.0]);
+        assert!((sc.genv[22] - 0.1).abs() < 1e-6);
     }
 }
