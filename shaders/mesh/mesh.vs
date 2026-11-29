@@ -18,7 +18,10 @@ uniform vec4 xf;
 out vec3 v_p; out vec3 v_n; out vec3 v_col; out vec3 v_base; out vec3 v_amb; out vec3 v_sun; out vec2 v_uv; out vec3 v_dk;
 // (mesh.fs's normal map: drawn smooth on this path)
 out vec3 v_lc; out vec3 v_ld;
+// (mesh.fs's per-pixel air: none here, the corners carry it)
+out vec3 v_fq; flat out vec4 v_fog; flat out vec3 v_fogc; flat out float v_fey;
 void main() {
+  v_fq = vec3(0.0); v_fog = vec4(0.0); v_fogc = vec3(0.0); v_fey = 0.0;
   v_p = wp; v_n = wn; v_col = col; v_base = base; v_amb = amb; v_sun = sun; v_uv = uv; v_dk = dk;
   v_lc = vec3(0.0); v_ld = vec3(0.0, 1.0, 0.0);
   float z = max(pz.w, 1e-4);
