@@ -266,7 +266,7 @@ impl Post {
         gl::bind_texture(gl::TEXTURE_2D, src);
         gl::uniform1i(self.u[prog][0], 0);
         if self.u[prog][1] >= 0 {
-            gl::uniform4f(self.u[prog][1], px[0], px[1], 0.0, 0.0);
+            gl::uniformn(self.u[prog][1], &[px[0], px[1]]);
         }
         gl::draw_arrays(gl::TRIANGLES, 0, 3);
     }
