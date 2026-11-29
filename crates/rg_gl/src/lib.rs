@@ -1220,7 +1220,7 @@ impl Renderer {
             match st {
                 Step::PostBegin { post } => {
                     let mut err = String::new();
-                    if let Some(f) = self.post.begin(v.width, v.height, post.dof > 0.0, &mut err) {
+                    if let Some(f) = self.post.begin(v.width, v.height, post.dof > 0.0 || post.shafts > 0.0, &mut err) {
                         post_frame = Some((self.fbo, depth_used));
                         self.fbo = f;
                         // the picture's own depth, cleared
@@ -1298,7 +1298,7 @@ impl Renderer {
                     let mut frame_fbo = None;
                     if let Some(ps) = post {
                         let mut err = String::new();
-                        if let Some(f) = self.post.begin(v.width, v.height, ps.dof > 0.0, &mut err) {
+                        if let Some(f) = self.post.begin(v.width, v.height, ps.dof > 0.0 || ps.shafts > 0.0, &mut err) {
                             frame_fbo = Some(self.fbo);
                             self.fbo = f;
                         }
@@ -1870,5 +1870,35 @@ mod tests {
         assert_eq!(size_step(12.3), 12.5);
         assert_eq!(size_step(40.0), size_step(40.3));
         assert!((size_step(100.0) - 100.0).abs() < 2.5);
+    }
+    #[test]
+    fn a_scene_with_passes_takes_its_sky_and_splats_into_them() {
+        let mut r = Renderer::new();
+        let mut nums = Vec::new();
+        // a box of the game's, then the scene: its sky (a box), its layer with
+        // screen passes (bloom) and a box after it (a splat's place), then the game's box
+        nums.extend(cmd(0.0, 0.0, 0.0, 10.0, 10.0, 1.0, &[], 0.0));
+        let scene_at = nums.len();
+        nums.extend(cmd(0.0, 0.0, 0.0, 360.0, 640.0, 1.0, &[], 0.0));
+        let lay = nums.len();
+        let post = [1.0, 0.8, 0.8, 0.2, 5.0, 0.0, 1.0, 0.0, 0.5];
+        nums.extend(cmd(9.0, 0.0, 18.0, 0.0, 0.0, 1.0, &post, 0.0));
+        nums.extend(cmd(0.0, 5.0, 5.0, 10.0, 10.0, 1.0, &[], 0.0));
+        let end = nums.len();
+        nums[lay + 5] = (lay - scene_at) as f32;
+        nums[lay + 6] = (end - lay) as f32;
+        nums.extend(cmd(0.0, 20.0, 20.0, 10.0, 10.0, 1.0, &[], 0.0));
+        let tris = vec![0.0f32; 6 * 3];
+        r.render(&mut NoHost, &nums, &[], &tris, &[], &[], &view(), [0.0; 4]);
+        // the game's box and the sky would join one draw: split at the scene
+        let kinds: Vec<&str> = r.steps.iter().map(|s| match s {
+            Step::Draw { .. } => "draw",
+            Step::PostBegin { .. } => "begin",
+            Step::PostEnd { .. } => "end",
+            Step::Tris { post: None, .. } => "tris",
+            Step::Tris { .. } => "tris+post",
+            _ => "other",
+        }).collect();
+        assert_eq!(kinds, ["draw", "begin", "draw", "tris", "draw", "end", "draw"]);
     }
 }
