@@ -173,7 +173,7 @@ pub struct Meshes {
 
 /// An instance: its place (`GDraw::m`, 12) and normals' matrix (`GDraw::n`, 9),
 /// gmesh.vs attributes 6…12.
-const INST: usize = 21;
+const INST: usize = 27;
 
 fn compile(vs_path: &str, fs_path: &str) -> Result<u32, String> {
     compile_with(vs_path, fs_path, "")
@@ -639,6 +639,8 @@ impl Meshes {
             for &i in g.iter() {
                 inst.extend_from_slice(&draws[i].m);
                 inst.extend_from_slice(&draws[i].n);
+                inst.extend_from_slice(&draws[i].tint);
+                inst.extend_from_slice(&draws[i].uvo);
             }
         }
         if self.ginst == 0 {
@@ -676,8 +678,8 @@ impl Meshes {
                 gl::enable_attrib(i);
                 gl::attrib_pointer(i, size, gl::FLOAT, false, (GSTRIDE * 4) as i32, off);
             }
-            // the instances' place and normals, one each
-            for i in 6..13u32 {
+            // the instances' place, normals, tint and places' offset, one each
+            for i in 6..15u32 {
                 gl::enable_attrib(i);
                 gl::attrib_divisor(i, 1);
             }
@@ -717,7 +719,7 @@ impl Meshes {
         }
         gl::bind_vertex_array(vao);
         gl::bind_buffer(gl::ARRAY_BUFFER, self.ginst);
-        for k in 0..7u32 {
+        for k in 0..9u32 {
             gl::attrib_pointer(6 + k, 3, gl::FLOAT, false, (INST * 4) as i32, (first * INST + k as usize * 3) * 4);
         }
         gl::draw_arrays_instanced(gl::TRIANGLES, 0, count, n as i32);
@@ -931,7 +933,7 @@ impl Meshes {
             let Some((vao, count)) = self.gbuf(&casters[g[0]], now) else { continue };
             gl::bind_vertex_array(vao);
             gl::bind_buffer(gl::ARRAY_BUFFER, self.ginst);
-            for k in 0..7u32 {
+            for k in 0..9u32 {
                 gl::attrib_pointer(6 + k, 3, gl::FLOAT, false, (INST * 4) as i32, (first * INST + k as usize * 3) * 4);
             }
             gl::draw_arrays_instanced(gl::TRIANGLES, 0, count, g.len() as i32);
@@ -1076,7 +1078,7 @@ mod tests {
         use rg_shader::gpu::{GDraw, GMesh, GENV};
         use std::rc::Rc;
         let mut m = Meshes::default();
-        let draw = |mesh: &Rc<GMesh>| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: false, key: String::new(), uniforms: String::new(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, parts: None };
+        let draw = |mesh: &Rc<GMesh>| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: false, key: String::new(), uniforms: String::new(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, tint: [1.0; 3], uvo: [0.0; 3], parts: None };
         let a = Rc::new(GMesh { id: 1, data: vec![0.0; GSTRIDE * 3] });
         let b = Rc::new(GMesh { id: 2, data: vec![0.0; GSTRIDE * 6] });
         m.set_gdraws(&[draw(&a), draw(&b)], &[0.0; GENV]);
@@ -1098,7 +1100,7 @@ mod tests {
         let mut m = Meshes::default();
         let fish = Rc::new(GMesh { id: 1, data: vec![0.0; GSTRIDE * 3] });
         let rock = Rc::new(GMesh { id: 2, data: vec![0.0; GSTRIDE * 3] });
-        let draw = |mesh: &Rc<GMesh>, u: &str| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: true, key: "fish".into(), uniforms: u.into(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, parts: None };
+        let draw = |mesh: &Rc<GMesh>, u: &str| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: true, key: "fish".into(), uniforms: u.into(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, tint: [1.0; 3], uvo: [0.0; 3], parts: None };
         // seventy fish of one kind, a rock among them, and a kind of its own uniforms
         let mut d: Vec<GDraw> = (0..70).map(|_| draw(&fish, "silver:1")).collect();
         d.insert(30, draw(&rock, "silver:1"));

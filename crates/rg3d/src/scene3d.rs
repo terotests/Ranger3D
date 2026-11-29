@@ -110,6 +110,16 @@
 //!                                                        // others colour each face by it (PNG, baseline
 //!                                                        // JPEG; picture.rs); "" takes it off (also "set")
 //!                      textureRepeat: [u, v],            // the places times these (1, 1): tiles the picture
+//!                      uvOffset: [u, v],                 // added to the places after the repeat (0, 0)
+//!                      uvMode: "world",                  // the picture by the world's places, not the
+//!                                                        // corners': each face on the side it looks most
+//!                                                        // to (walls across and down, roofs x, z),
+//!                                                        // textureRepeat then tiles a unit; no places
+//!                                                        // needed (a box); GL hosts' GPU meshes, elsewhere
+//!                                                        // the corners' places ("" back to those)
+//!                      tint: "#ffcc88" | [r, g, b],      // the colours and picture times this (1, 1, 1);
+//!                                                        // objects alike but for tint and uvOffset are
+//!                                                        // still one GPU draw (one mesh, instances)
 //!                      normalMap: "img/rust_n.png",      // the surface's small bumps by the same places
 //!                                                        // (OpenGL convention: green up); the sun and
 //!                                                        // lamps light them per pixel on the GPU path
@@ -119,7 +129,7 @@
 //!                      group })                          // objects of one group (a house) are sorted
 //!                                                        // as one thing by the group's middle, and by
 //!                                                        // layer only among themselves
-//! rg.three("set",    { id, x, y, z, rx, ry, rz, wy, sx, sy, sz, color, visible, shiny, opacity, blur,
+//! rg.three("set",    { id, x, y, z, rx, ry, rz, wy, sx, sy, sz, color, visible, shiny, opacity, blur, tint, uvOffset,
 //!                      heights,                          // a heightfield's new heights
 //!                      puffs })                          // a "puffs" object's puffs (one call for all)
 //! rg.three("remove", { id })
@@ -883,7 +893,17 @@ struct Obj {
     /// a path in the files ("" none)
     texture: String,
     /// `textureRepeat: [u, v]` (1, 1): the corners' places on the picture times these
+    /// (with `uvMode: "world"`: tiles a world unit)
     uv_scale: [f64; 2],
+    /// `uvOffset: [u, v]` (0, 0): added to the places after the repeat
+    uv_off: [f64; 2],
+    /// `uvMode: "world"`: the picture by the pixel's place in the world (on
+    /// the side the face looks most to: walls and roofs tile without
+    /// places of their own), not by the corners' places; GL hosts' GPU meshes
+    uv_world: bool,
+    /// `tint`: the object's colours (its picture's too) times this (1, 1, 1);
+    /// objects alike apart from it still share one GPU mesh (one draw)
+    tint: V3,
     /// `normalMap`: the surface's bumps by the same places, a path in the
     /// files ("" none), and `normalScale` (1)
     normal_map: String,
@@ -975,7 +995,7 @@ fn gpu_corners(o: &Obj) -> (Vec<f32>, Vec<u32>) {
         }
         let a = ps[face[0]];
         let n = cross(sub(ps[face[1]], a), sub(ps[face[face.len() - 1]], a));
-        let (fc, _) = o.mesh.face_paint(fi, o.color, o.emissive);
+        let (fc, _) = o.paint(fi);
         for &i in face.iter() {
             vn[i] = add(vn[i], n);
             vc[i] = add(vc[i], fc);
@@ -1003,8 +1023,8 @@ fn gpu_corners(o: &Obj) -> (Vec<f32>, Vec<u32>) {
             out.push(f32::from_bits(u32::from_le_bytes(b)));
         }
         let uv = if o.mesh.uvs.len() == nv { o.mesh.uvs[i] } else { [0.0; 2] };
-        out.push((uv[0] as f64 * o.uv_scale[0]) as f32);
-        out.push((uv[1] as f64 * o.uv_scale[1]) as f32);
+        out.push((uv[0] as f64 * o.uv_scale[0] + o.uv_off[0]) as f32);
+        out.push((uv[1] as f64 * o.uv_scale[1] + o.uv_off[1]) as f32);
     }
     (out, idx)
 }
@@ -1025,6 +1045,11 @@ pub(crate) fn next_gen() -> u64 {
 }
 
 impl Obj {
+    /// face `fi`'s colour (times `tint`) and whether it is unlit
+    fn paint(&self, fi: usize) -> (V3, bool) {
+        let (c, unlit) = self.mesh.face_paint(fi, self.color, self.emissive);
+        ([c[0] * self.tint[0], c[1] * self.tint[1], c[2] * self.tint[2]], unlit)
+    }
     fn cache_key(&self) -> [f64; 16] {
         [self.gen as f64, if self.visible { 1.0 } else { 0.0 }, if self.emissive { 1.0 } else { 0.0 },
          self.pos[0], self.pos[1], self.pos[2], self.rot[0], self.rot[1], self.rot[2],
@@ -1083,6 +1108,21 @@ fn read_texture(a: &Json, dir: &str, o: &mut Obj) {
     let r: Vec<f64> = a.get("textureRepeat").items().iter().map(|v| v.as_num(1.0)).collect();
     if !r.is_empty() {
         *scale = [r[0], r.get(1).copied().unwrap_or(r[0])];
+    }
+    let off: Vec<f64> = a.get("uvOffset").items().iter().map(|v| v.as_num(0.0)).collect();
+    if !off.is_empty() {
+        o.uv_off = [off[0], off.get(1).copied().unwrap_or(0.0)];
+    }
+    if let Json::Str(m) = a.get("uvMode") {
+        o.uv_world = m == "world";
+    }
+    let t = a.get("tint");
+    let ts = t.items();
+    if ts.len() >= 3 {
+        // [r, g, b] factors (above 1 brightens)
+        o.tint = [0, 1, 2].map(|k| ts[k].as_num(1.0).clamp(0.0, 4.0));
+    } else if !t.is_null() {
+        o.tint = color(&t, [1.0, 1.0, 1.0]);
     }
 }
 
@@ -2198,6 +2238,9 @@ impl Scene {
                     uniforms: String::new(),
                     texture: String::new(),
                     uv_scale: [1.0, 1.0],
+                    uv_off: [0.0, 0.0],
+                    uv_world: false,
+                    tint: [1.0, 1.0, 1.0],
                     normal_map: String::new(),
                     normal_k: 1.0,
                     baked: String::new(),
@@ -2904,7 +2947,7 @@ impl Scene {
                 if x1 < 0.0 || y1 < 0.0 || x0 > w as f32 || y0 > h as f32 {
                     continue;
                 }
-                let (fc, unlit) = o.mesh.face_paint(fi, o.color, o.emissive);
+                let (fc, unlit) = o.paint(fi);
                 let lit = if unlit { fc } else { self.shade_shiny(n, centre, fc, o.shiny, cam, o.env) };
                 let dist = dot(towards, towards).sqrt();
                 let depth = view.iter().map(|p| p[2]).sum::<f64>() / view.len() as f64;
@@ -2970,7 +3013,7 @@ impl Scene {
     /// places, and any `texture` of an object with a game's hook (the hook
     /// samples `rg_tex` by places of its own, as a rock does from three sides).
     fn hook_picture<'a>(&self, o: &'a Obj) -> &'a str {
-        if Self::textured(o) || (!o.texture.is_empty() && !self.shader_key(&o.shader).is_empty()) { o.texture.as_str() } else { "" }
+        if Self::textured(o) || (!o.texture.is_empty() && (o.uv_world || !self.shader_key(&o.shader).is_empty())) { o.texture.as_str() } else { "" }
     }
 
     fn textured(o: &Obj) -> bool {
@@ -2987,7 +3030,9 @@ impl Scene {
     /// game's, or the engine's own for a picture): see `mtris`.
     fn hooked(&self, o: &Obj) -> bool {
         // (an object out of focus is drawn apart, without hooks: `btris`)
-        self.mesh_ok && o.opacity >= 1.0 && !(self.blur_ok && o.blur > 0.0) && (!self.shader_key(&o.shader).is_empty() || Self::textured(o) || Self::bumped(o))
+        self.mesh_ok && o.opacity >= 1.0 && !(self.blur_ok && o.blur > 0.0) && (!self.shader_key(&o.shader).is_empty() || Self::textured(o) || Self::bumped(o)
+            // (by the world's places: on the GPU meshes only)
+            || (o.uv_world && self.gpu_ok && (!o.texture.is_empty() || (!o.normal_map.is_empty() && o.normal_k > 0.0))))
     }
 
     /// The pictures to read on the CPU (lib.rs, before `render`): those of
@@ -3725,6 +3770,8 @@ impl Scene {
                         uv: [1.0, 1.0],
                         normal_map: String::new(),
                         normal_k: 1.0,
+                        tint: [1.0; 3],
+                        uvo: [0.0; 3],
                         parts: Some(Rc::new(u)),
                     });
                 }
@@ -3759,8 +3806,10 @@ impl Scene {
                     // (a game's hook has its picture without places too: it samples it by its own)
                     texture: if hook { self.hook_picture(o).to_string() } else { String::new() },
                     uv: [o.uv_scale[0] as f32, o.uv_scale[1] as f32],
-                    normal_map: if hook && Self::bumped(o) { o.normal_map.clone() } else { String::new() },
+                    normal_map: if hook && (Self::bumped(o) || (o.uv_world && o.normal_k > 0.0)) { o.normal_map.clone() } else { String::new() },
                     normal_k: o.normal_k as f32,
+                    tint: [o.tint[0] as f32, o.tint[1] as f32, o.tint[2] as f32],
+                    uvo: [o.uv_off[0] as f32, o.uv_off[1] as f32, if o.uv_world { 1.0 } else { 0.0 }],
                     parts: None,
                 });
                 drawn += o.mesh.faces.len();
@@ -3869,7 +3918,7 @@ impl Scene {
             // mesh/mesh_gpu.vs), so a turning rock costs the CPU nothing a frame.
             if self.mesh_gpu && o.smooth && !o.mesh.faces.is_empty() && !o.double && o.opacity >= 1.0 && !o.wsurf
                 && o.mesh.glow.is_empty() && o.shiny <= 0.0 && o.env <= 0.0 && self.fog.is_none() && self.water.is_none()
-                && !blurred && self.hooked(o) && self.plain_light() {
+                && !blurred && !o.uv_world && self.hooked(o) && self.plain_light() {
                 let mkey = self.shader_key(&o.shader);
                 let pic = self.hook_picture(o);
                 let mut g = o.gpu.borrow_mut();
@@ -3879,7 +3928,7 @@ impl Scene {
                 // (what the kept corners come from: size, colour, the mesh)
                 let sum = o.mesh.verts.iter().fold(0.0, |a, v| a + v[0] + 2.0 * v[1] + 3.0 * v[2]);
                 let key = vec![o.scale[0], o.scale[1], o.scale[2], o.color[0], o.color[1], o.color[2], o.mesh.verts.len() as f64,
-                    o.mesh.faces.len() as f64, o.mesh.cols.len() as f64, o.mesh.horizon.len() as f64, sum, o.mesh.uvs.len() as f64, o.uv_scale[0], o.uv_scale[1]];
+                    o.mesh.faces.len() as f64, o.mesh.cols.len() as f64, o.mesh.horizon.len() as f64, sum, o.mesh.uvs.len() as f64, o.uv_scale[0], o.uv_scale[1], o.uv_off[0], o.uv_off[1], o.tint[0], o.tint[1], o.tint[2]];
                 if g.key != key {
                     let (verts, idx) = gpu_corners(o);
                     g.verts = std::rc::Rc::new(verts);
@@ -3953,7 +4002,7 @@ impl Scene {
                 let sl = sunl.unwrap_or([0.0; 3]);
                 let sum = o.mesh.verts.iter().fold(0.0, |a, v| a + v[0] + 2.0 * v[1] + 3.0 * v[2]);
                 let key = vec![o.rot[0], o.rot[1], o.rot[2], o.wy, o.scale[0], o.scale[1], o.scale[2], o.color[0], o.color[1], o.color[2],
-                    if o.emissive { 1.0 } else { 0.0 }, world.len() as f64, o.mesh.faces.len() as f64, o.mesh.cols.len() as f64, o.mesh.horizon.len() as f64, sum, sl[0], sl[1], sl[2], o.mesh.tint.iter().fold(o.mesh.tint.len() as f64, |a, t| a + t[0] + 2.0 * t[1] + 3.0 * t[2])];
+                    if o.emissive { 1.0 } else { 0.0 }, world.len() as f64, o.mesh.faces.len() as f64, o.mesh.cols.len() as f64, o.mesh.horizon.len() as f64, sum, sl[0], sl[1], sl[2], o.mesh.tint.iter().fold(o.mesh.tint.len() as f64, |a, t| a + t[0] + 2.0 * t[1] + 3.0 * t[2]), o.tint[0], o.tint[1], o.tint[2]];
                 if kept.0 != key {
                     let mut vn = vec![[0.0; 3]; world.len()];
                     let mut vc = vec![[0.0; 3]; world.len()];
@@ -3961,7 +4010,7 @@ impl Scene {
                     for (fi, face) in o.mesh.faces.iter().enumerate() {
                         let a = world[face[0]];
                         let n = cross(sub(world[face[1]], a), sub(world[face[face.len() - 1]], a));
-                        let (fc, _) = o.mesh.face_paint(fi, o.color, o.emissive);
+                        let (fc, _) = o.paint(fi);
                         for &i in face.iter() {
                             vn[i] = add(vn[i], n);
                             vc[i] = add(vc[i], fc);
@@ -4010,7 +4059,7 @@ impl Scene {
                 } else {
                     sub(self.fogged_at(self.shade_sunlit(nn, p, [1.0; 3], 0.0, cam, o.env, sun_k), p), self.fogged_at(self.shade_sunlit(nn, p, [0.0; 3], 0.0, cam, o.env, sun_k), p))
                 };
-                [(uv[0] as f64 * o.uv_scale[0]) as f32, (uv[1] as f64 * o.uv_scale[1]) as f32, dk[0] as f32, dk[1] as f32, dk[2] as f32]
+                [(uv[0] as f64 * o.uv_scale[0] + o.uv_off[0]) as f32, (uv[1] as f64 * o.uv_scale[1] + o.uv_off[1]) as f32, dk[0] as f32, dk[1] as f32, dk[2] as f32]
             };
             // A smooth, solid, lit mesh (a rock of 20 000 triangles): a corner goes to the
             // screen and gets its light once, not once for each triangle round it, and a
@@ -4137,7 +4186,7 @@ impl Scene {
                 if x1 < 0.0 || y1 < 0.0 || x0 > w || y0 > h {
                     continue;
                 }
-                let (fc, unlit) = o.mesh.face_paint(fi, o.color, o.emissive);
+                let (fc, unlit) = o.paint(fi);
                 if hook {
                     // per pixel by the hook (see `mtris`); a face cut by the near plane is
                     // cut here with its corners' values, so it keeps the hook (a sheet of
@@ -4677,6 +4726,38 @@ mod mesh_tests {
         sc.eye_no = 0;
         sc.render(&mut DrawStream::new(), 400.0, 400.0);
         assert_eq!(sc.genv[24], 0.0);
+    }
+
+    #[test]
+    fn tinted_boxes_share_one_gpu_mesh_and_world_places_need_none() {
+        let mut sc = Scene::new();
+        sc.command("camera", &rg_core::json::parse(r#"{ "x": 0, "y": 2, "z": 10, "lookAt": [0, 0, 0] }"#));
+        sc.command("light", &rg_core::json::parse(r#"{ "id": "amb", "type": "ambient", "intensity": 0.4 }"#));
+        sc.command("add", &rg_core::json::parse(r##"{ "id": "a", "shape": "box", "x": -2, "color": "#ffffff", "tint": "#ff0000" }"##));
+        sc.command("add", &rg_core::json::parse(r##"{ "id": "b", "shape": "box", "x": 2, "color": "#ffffff", "tint": [0, 0.5, 1], "uvOffset": [0.25, 0.5] }"##));
+        sc.gl = true;
+        sc.mesh_ok = true;
+        sc.gpu_ok = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert_eq!(sc.gdraws.len(), 2);
+        assert!(Rc::ptr_eq(&sc.gdraws[0].mesh, &sc.gdraws[1].mesh), "one mesh for both");
+        let b = sc.gdraws.iter().find(|d| d.uvo[0] == 0.25).unwrap();
+        assert_eq!(b.tint, [0.0, 0.5, 1.0]);
+        assert_eq!(b.uvo, [0.25, 0.5, 0.0]);
+        // a box has no places: a picture by the world's goes through the hook all the same
+        sc.command("set", &rg_core::json::parse(r#"{ "id": "a", "texture": "img/wall.png", "uvMode": "world", "textureRepeat": [0.5, 0.5] }"#));
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        let a = sc.gdraws.iter().find(|d| d.hook).unwrap();
+        assert_eq!((a.uvo[2], a.uv, a.texture.as_str()), (1.0, [0.5, 0.5], "/img/wall.png"));
+        // on the CPU the tint is in the face colours
+        let mut cpu = Scene::new();
+        cpu.command("camera", &rg_core::json::parse(r#"{ "x": 0, "y": 0, "z": 10, "lookAt": [0, 0, 0] }"#));
+        cpu.command("light", &rg_core::json::parse(r#"{ "id": "amb", "type": "ambient", "intensity": 1 }"#));
+        cpu.command("add", &rg_core::json::parse(r##"{ "id": "a", "shape": "box", "color": "#ffffff", "tint": [1, 0, 0] }"##));
+        cpu.gl = true;
+        cpu.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert!(!cpu.tris.is_empty());
+        assert!(cpu.tris.chunks_exact(6).all(|c| c[4] == 0.0 && c[5] == 0.0 && c[3] > 0.0), "red only");
     }
 
     #[test]

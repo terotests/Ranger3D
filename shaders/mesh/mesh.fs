@@ -11,6 +11,9 @@ in vec3 v_p; in vec3 v_n; in vec3 v_col; in vec3 v_base; in vec3 v_amb; in vec3 
 in vec3 v_lc; in vec3 v_ld;
 // the air per pixel (gmesh.vs; v_fog.x 0: the corners carried it)
 in vec3 v_fq; flat in vec4 v_fog; flat in vec3 v_fogc; flat in float v_fey;
+// 1: the picture by the world's places (rg.three add { uvMode: "world" }), v_uv the offset
+flat in float v_uvw;
+uniform vec2 rg_uvk;
 #ifdef RG_SHADOW
 // the sun's shadow (mesh/gmesh.vs)
 in vec3 v_sc; in vec3 v_shc; in vec3 v_shd;
@@ -51,12 +54,12 @@ vec3 textured(Mesh m) { return m.col + m.base * (m.tex.rgb - 1.0) * m.dk; }
 // The normal map's normal at the pixel: its tangent frame from how the place
 // and the picture's places change across the pixel (no tangents in the mesh).
 // The picture's (0, 0) is its top left, so the map's green (up) is -v.
-vec3 bumped(vec3 n) {
-  vec3 tn = texture(rg_ntex, v_uv).xyz * 2.0 - 1.0;
+vec3 bumped(vec3 n, vec2 uv) {
+  vec3 tn = texture(rg_ntex, uv).xyz * 2.0 - 1.0;
   tn.xy *= rg_bump;
   vec3 q = v_p - rg_eye;
   vec3 dp1 = dFdx(q), dp2 = dFdy(q);
-  vec2 du1 = dFdx(v_uv), du2 = dFdy(v_uv);
+  vec2 du1 = dFdx(uv), du2 = dFdy(uv);
   vec3 a = cross(dp2, n), b = cross(n, dp1);
   vec3 t = a * du1.x + b * du2.x;
   vec3 s = a * du1.y + b * du2.y;
@@ -66,10 +69,22 @@ vec3 bumped(vec3 n) {
   return normalize(t * (k * tn.x) - s * (k * tn.y) + n * tn.z);
 }
 
+// The world's places on the side the face looks most to (a wall: across it
+// and down, the picture's v; a roof or floor: x, z), times the repeat (tiles a
+// world unit), plus the offset.
+vec2 world_uv(vec3 n) {
+  vec3 a = abs(n);
+  vec2 w = a.y >= a.x && a.y >= a.z ? v_p.xz
+         : a.x >= a.z ? vec2(n.x > 0.0 ? -v_p.z : v_p.z, -v_p.y)
+         : vec2(n.z > 0.0 ? v_p.x : -v_p.x, -v_p.y);
+  return w * rg_uvk + v_uv;
+}
+
 void main() {
   vec3 n = normalize(v_n);
   vec3 v = normalize(v_p - rg_eye);
-  vec4 tx = rg_textured > 0.5 ? texture(rg_tex, v_uv) : vec4(1.0);
+  vec2 uv = v_uvw > 0.5 ? world_uv(n) : v_uv;
+  vec4 tx = rg_textured > 0.5 ? texture(rg_tex, uv) : vec4(1.0);
   vec3 col = v_col, dk = v_dk;
 #ifdef RG_SHADOW
   float sh = 1.0 - rg_sunlit(v_sc);
@@ -78,7 +93,7 @@ void main() {
 #endif
   if (rg_bump > 0.0) {
     // the sun and lamps on the tilted normal instead of the smooth one
-    vec3 nb = bumped(n);
+    vec3 nb = bumped(n, uv);
     float ll = length(v_ld);
     vec3 l = ll > 1e-12 ? v_ld / ll : n;
     vec3 d = v_lc * (max(dot(nb, l), 0.0) - max(dot(n, l), 0.0));
@@ -92,6 +107,6 @@ void main() {
     col = col * fk + fa;
     dk *= fk;
   }
-  vec4 c = mesh(Mesh(v_p, n, col, v_base, v_amb, v_sun, rg_eye, v, rg_time, v_uv, tx, dk));
+  vec4 c = mesh(Mesh(v_p, n, col, v_base, v_amb, v_sun, rg_eye, v, rg_time, uv, tx, dk));
   o = vec4(c.rgb, 1.0);
 }

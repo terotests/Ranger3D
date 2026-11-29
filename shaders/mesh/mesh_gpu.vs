@@ -36,6 +36,7 @@ out vec2 v_uv; out vec3 v_dk;
 out vec3 v_lc; out vec3 v_ld;
 // (mesh.fs's per-pixel air: none here, the corners carry it)
 out vec3 v_fq; flat out vec4 v_fog; flat out vec3 v_fogc; flat out float v_fey;
+flat out float v_uvw;   // (the corners' places: mesh.fs)
 
 // scene3d.rs horizon_light: up is the way out from the middle through the corner
 float horizonLight(vec3 up, vec3 l) {
@@ -55,7 +56,7 @@ float horizonLight(vec3 up, vec3 l) {
 }
 
 void main() {
-  v_fq = vec3(0.0); v_fog = vec4(0.0); v_fogc = vec3(0.0); v_fey = 0.0;
+  v_fq = vec3(0.0); v_fog = vec4(0.0); v_fogc = vec3(0.0); v_fey = 0.0; v_uvw = 0.0;
   vec3 n = vec3(dot(g_r0, pn), dot(g_r1, pn), dot(g_r2, pn));
   v_p = vec3(dot(g_r0, ps), dot(g_r1, ps), dot(g_r2, ps)) + g_pos;
   v_n = n;

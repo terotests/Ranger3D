@@ -22,6 +22,10 @@ layout(location = 9) in vec3 rg_mt;
 layout(location = 10) in vec3 rg_n0;
 layout(location = 11) in vec3 rg_n1;
 layout(location = 12) in vec3 rg_n2;
+// its colours times rg_tint; its places plus rg_uvo.xy, rg_uvo.z 1: the
+// picture by the world's places (mesh.fs; v_uv then carries the offset)
+layout(location = 13) in vec3 rg_tint;
+layout(location = 14) in vec3 rg_uvo;
 // shiny, env, depth bias, the water's surface (1); the picture's repeat
 uniform vec4 rg_mat;
 uniform vec2 rg_uvk;
@@ -38,6 +42,7 @@ out vec3 v_lc; out vec3 v_ld;
 // height, v_fq the corner from the eye; v_fog.x 0 when the corners carry it
 // (under water, or no fog)
 out vec3 v_fq; flat out vec4 v_fog; flat out vec3 v_fogc; flat out float v_fey;
+flat out float v_uvw;
 #ifdef RG_SHADOW
 // the sun's shadow (lib/shadow.glsl): the corner on the map (0..1), what the
 // shadowing sun gives its colour (lit, through the fog; taken off in shadow)
@@ -56,7 +61,7 @@ void main() {
   vec3 lq = place(a_lp);
   vec3 n = normalize(rg_n0 * a_n.x + rg_n1 * a_n.y + rg_n2 * a_n.z);
   vec3 P = lq + rg_eye;
-  vec3 base = a_col;
+  vec3 base = a_col * rg_tint;
   float lit = a_su.x;
   vec3 k, fadd;
   fog_at(lq, k, fadd);
@@ -168,7 +173,8 @@ void main() {
   v_base = base;
   v_amb = rest;
   v_sun = sunl;
-  v_uv = a_uv * rg_uvk;
+  v_uv = rg_uvo.z > 0.5 ? rg_uvo.xy : a_uv * rg_uvk + rg_uvo.xy;
+  v_uvw = rg_uvo.z;
   // what a unit of base becomes on the screen (lit, through the fog)
   v_dk = (rest + sunl * net) * k;
   gl_Position = rg_clip(q, rg_mat.z);
