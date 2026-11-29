@@ -7,6 +7,7 @@
 //!
 //! ```text
 //! rg.three("scene",  { background: "#87ceeb" | ["#top", "#bottom"], fog: [near, far] | { type: "exp" | "exp2", density, height, falloff }, fogColor,
+//!                      post: { bloom: true | { intensity, threshold, knee, radius }, tonemap: "aces", exposure, vignette: n | { amount, softness } },   // screen passes on a GL host (rg_gl post.rs)
 //!                      ground: { y, color } })            // an endless floor at height y
 //!                      shadows: true | { size, res, depth, bias } | false
 //!                                     // the strongest sun casts shadows of the meshes drawn on the
@@ -1593,6 +1594,78 @@ impl Fog {
     }
 }
 
+/// The screen passes after the 3D layer (rg.three("scene", { post: { bloom,
+/// tonemap, exposure, vignette } })), drawn by a GL host (rg_gl post.rs) and
+/// skipped by the others. `bloom: { intensity, threshold, knee, radius }`:
+/// what is brighter than threshold (0…1, softened over knee) spreads over the
+/// screen, radius 1…6 halvings; `tonemap: "aces"`; `exposure`: a factor
+/// before it; `vignette: { amount, softness }` darkens the corners.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Post {
+    pub bloom: f64,
+    pub threshold: f64,
+    pub knee: f64,
+    pub radius: f64,
+    pub tonemap: bool,
+    pub exposure: f64,
+    pub vignette: f64,
+    pub vsoft: f64,
+}
+
+impl Default for Post {
+    fn default() -> Post {
+        Post { bloom: 0.0, threshold: 0.8, knee: 0.2, radius: 5.0, tonemap: false, exposure: 1.0, vignette: 0.0, vsoft: 0.5 }
+    }
+}
+
+impl Post {
+    pub fn from_json(v: &Json) -> Post {
+        let mut p = Post::default();
+        if let Json::Bool(false) = v {
+            return Post::default();
+        }
+        match v.get("bloom") {
+            Json::Bool(true) => { p.bloom = 0.8; p.threshold = 0.8; p.knee = 0.2; p.radius = 5.0; }
+            b @ Json::Obj(_) => {
+                p.bloom = b.get("intensity").as_num(0.8).max(0.0);
+                p.threshold = b.get("threshold").as_num(0.8).clamp(0.0, 4.0);
+                p.knee = b.get("knee").as_num(0.2).clamp(0.0, 1.0);
+                p.radius = b.get("radius").as_num(5.0).clamp(1.0, 6.0).round();
+            }
+            Json::Num(n) => { p.bloom = n.max(0.0); p.threshold = 0.8; p.knee = 0.2; p.radius = 5.0; }
+            _ => {}
+        }
+        p.tonemap = matches!(v.get("tonemap"), Json::Bool(true)) || v.get("tonemap").as_str() == "aces";
+        p.exposure = v.get("exposure").as_num(1.0).max(0.0);
+        match v.get("vignette") {
+            Json::Num(n) => { p.vignette = n.clamp(0.0, 1.0); p.vsoft = 0.5; }
+            Json::Bool(true) => { p.vignette = 0.4; p.vsoft = 0.5; }
+            g @ Json::Obj(_) => {
+                p.vignette = g.get("amount").as_num(0.4).clamp(0.0, 1.0);
+                p.vsoft = g.get("softness").as_num(0.5).clamp(0.01, 1.0);
+            }
+            _ => {}
+        }
+        p
+    }
+
+    /// Nothing to do: the layer is drawn straight into the frame.
+    pub fn off(&self) -> bool {
+        self.bloom <= 0.0 && !self.tonemap && self.vignette <= 0.0 && (self.exposure - 1.0).abs() < 1e-6
+    }
+
+    /// The 3D layer command's extra numbers: version 1, bloom intensity,
+    /// threshold, knee, radius, tonemap, exposure, vignette, its softness;
+    /// none when off.
+    pub fn extras(&self) -> Vec<f32> {
+        if self.off() {
+            return Vec::new();
+        }
+        [1.0, self.bloom, self.threshold, self.knee, self.radius, if self.tonemap { 1.0 } else { 0.0 }, self.exposure, self.vignette, self.vsoft]
+            .iter().map(|&x| x as f32).collect()
+    }
+}
+
 pub struct Scene {
     pub active: bool,
     pub water: Option<Water>,
@@ -1667,6 +1740,8 @@ pub struct Scene {
     /// this scene's layer without its see-through triangles, which lib.rs puts in a
     /// layer of their own after the world's (`through_from`: where they start in `tris`)
     pub split_through: bool,
+    /// the screen passes after the 3D layer (rg.three scene { post }), rg_gl
+    pub post: Post,
     /// how many of `tris`' numbers, from the first see-through triangle, are backdrop
     /// faces (see-through objects with a layer below 0): they stay before a JSX world
     pub through_back: usize,
@@ -1948,6 +2023,7 @@ impl Scene {
             eye: None,
             eyes_only: false,
             split_through: false,
+            post: Post::default(),
             through_back: 0,
             globe: None,
             planets: Vec::new(),
@@ -1986,6 +2062,9 @@ impl Scene {
                 let fog = a.get("fog");
                 if !fog.is_null() {
                     self.fog = Fog::from_json(&fog);
+                }
+                if !a.get("post").is_null() {
+                    self.post = Post::from_json(&a.get("post"));
                 }
                 match a.get("shadows") {
                     Json::Bool(true) => self.shadow = Some([30.0, 1024.0, 80.0, 0.002]),
@@ -2562,7 +2641,7 @@ impl Scene {
         if self.gl && self.globe.is_none() && self.planets.is_empty() && self.stars.is_empty() {
             self.render_gl(w, h, true);
             if self.unified {
-                out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty());
+                out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras());
             }
             self.render_splats(out, w, h);
             return;
@@ -2629,7 +2708,7 @@ impl Scene {
         if self.gl && self.unified {
             // the objects in front of the sky, the globes and the stars, depth-tested
             self.render_gl(w, h, false);
-            out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty());
+            out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras());
             self.render_splats(out, w, h);
             return;
         }
@@ -5585,5 +5664,47 @@ mod fog_tests {
         assert!(sc.genv.len() > 22, "genv {}", sc.genv.len());
         assert_eq!(&sc.genv[14..17], &[3.0, 0.03, 5.0]);
         assert!((sc.genv[22] - 0.1).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod post_tests {
+    use super::*;
+    use rg_core::json::parse;
+
+    #[test]
+    fn no_passes_unless_asked() {
+        assert!(Post::default().off());
+        assert!(Post::from_json(&parse("false")).off());
+        assert!(Post::from_json(&parse("{}")).off());
+        assert!(Post::default().extras().is_empty());
+    }
+
+    #[test]
+    fn bloom_tonemap_and_vignette_go_to_the_layer_command() {
+        let p = Post::from_json(&parse(r#"{ "bloom": { "intensity": 1.2, "threshold": 0.7 }, "tonemap": "aces", "exposure": 1.1, "vignette": 0.45 }"#));
+        let x = p.extras();
+        assert_eq!(x.len(), 9);
+        assert_eq!(x[0], 1.0);
+        assert!((x[1] - 1.2).abs() < 1e-6 && (x[2] - 0.7).abs() < 1e-6 && x[5] == 1.0 && (x[7] - 0.45).abs() < 1e-6);
+        let mut sc = Scene::new();
+        sc.command("scene", &parse(r#"{ "post": { "bloom": true } }"#));
+        sc.command("camera", &parse(r#"{ "x": 0, "y": 0, "z": 10, "lookAt": [0, 0, 0] }"#));
+        sc.command("add", &parse(r##"{ "id": "b", "shape": "box", "color": "#ffffff" }"##));
+        sc.gl = true;
+        sc.unified = true;
+        let mut out = DrawStream::new();
+        sc.render(&mut out, 400.0, 400.0);
+        // the 3D layer command carries the passes as its extra numbers
+        let mut i = 0;
+        let mut found = false;
+        while i + crate::draw::HEADER <= out.nums.len() {
+            let n = out.nums[i + 22] as usize;
+            if out.nums[i] == 9.0 && n == 9 && out.nums[i + crate::draw::HEADER] == 1.0 {
+                found = true;
+            }
+            i += crate::draw::HEADER + n;
+        }
+        assert!(found);
     }
 }
