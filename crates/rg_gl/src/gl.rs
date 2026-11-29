@@ -200,8 +200,9 @@ pub mod sys {
     }
 
     /// Where libEGL / libGLESv2 are looked for: RG_GLES_DIR first (a folder
-    /// holding both), then the system's (Linux) or a Chrome / Chromium /
-    /// Electron app's ANGLE (macOS).
+    /// holding both), then the system's (Linux) or an app's ANGLE (macOS:
+    /// Chrome up to ~v156, Electron apps such as VS Code or Cursor, the
+    /// Android emulator; Chrome 157+ no longer ships libEGL/libGLESv2).
     fn candidates(lib: &str) -> Vec<String> {
         let mut out = Vec::new();
         let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
@@ -215,6 +216,9 @@ pub mod sys {
                 format!("{}/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Libraries", home),
                 "/Applications/Chromium.app/Contents/Frameworks/Chromium Framework.framework/Versions/Current/Libraries".to_string(),
                 "/Applications/Visual Studio Code.app/Contents/Frameworks/Electron Framework.framework/Versions/Current/Libraries".to_string(),
+                "/Applications/Cursor.app/Contents/Frameworks/Electron Framework.framework/Versions/Current/Libraries".to_string(),
+                "/Applications/Claude.app/Contents/Frameworks/Electron Framework.framework/Versions/Current/Libraries".to_string(),
+                format!("{}/Library/Android/sdk/emulator/lib64/gles_angle", home),
                 "/opt/homebrew/lib".to_string(),
                 "/usr/local/lib".to_string(),
             ] {
