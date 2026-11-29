@@ -168,6 +168,11 @@ enum Step {
     /// `phong`: the per-pixel lit meshes (`ptris`) first, in the same depth
     /// (`through`: where its see-through corners start, which leave the depth as it is)
     Tris { first: i32, count: i32, through: i32, phong: bool, clip: Clip, post: Option<post::Settings> },
+    /// the screen passes over a whole scene (its sky, stars, globes, 3D layer
+    /// and splats): from here the steps draw into the passes' picture
+    PostBegin { post: post::Settings },
+    /// the passes' picture through the passes into the frame
+    PostEnd { post: post::Settings, clip: Clip },
 }
 
 struct Pic {
@@ -722,7 +727,18 @@ impl Renderer {
         let white = self.white;
         let n = nums.len();
         let mut i = 0usize;
+        // each command's start: (its number index, the steps and indices before it)
+        let mut marks: Vec<(usize, usize, u32)> = Vec::new();
+        // a scene's passes still open: where its commands end
+        let mut post_end: Option<(usize, post::Settings, Clip)> = None;
         while i + HEADER <= n {
+            if let Some((end, ps, pc)) = post_end {
+                if i >= end {
+                    self.steps.push(Step::PostEnd { post: ps, clip: pc });
+                    post_end = None;
+                }
+            }
+            marks.push((i, self.steps.len(), self.idx.len() as u32));
             let k = nums[i] as i32;
             let (x, y, w, h) = (nums[i + 1], nums[i + 2], nums[i + 3], nums[i + 4]);
             let (r, g, b, a) = (nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8]);
@@ -770,7 +786,28 @@ impl Renderer {
                     }
                     let through = lo;
                     // the screen passes (post.rs): not in a VR eye's port
-                    let post = if self.port.is_none() { post::Settings::from_extras(extras) } else { None };
+                    let mut post = if self.port.is_none() { post::Settings::from_extras(extras) } else { None };
+                    // (r, g: the scene's commands before and after this one, scene3d.rs
+                    // `post_span`): the passes take them all, globes and splats too
+                    let (back, ahead) = (r.max(0.0) as usize, g.max(0.0) as usize);
+                    if let (Some(ps), true, None) = (post, back > 0 || ahead > 0, post_end) {
+                        let at = marks.last().map(|m| m.0).unwrap_or(0);
+                        let start = at.saturating_sub(back);
+                        if let Some(&(_, si, ii)) = marks.iter().find(|m| m.0 >= start) {
+                            // a draw that joined shapes from before the scene: split at its start
+                            if si > 0 {
+                                if let Step::Draw { tex, first, count, clip: dc } = self.steps[si - 1] {
+                                    if first < ii && first + count > ii {
+                                        self.steps[si - 1] = Step::Draw { tex, first, count: ii - first, clip: dc };
+                                        self.steps.insert(si, Step::Draw { tex, first: ii, count: first + count - ii, clip: dc });
+                                    }
+                                }
+                            }
+                            self.steps.insert(si, Step::PostBegin { post: ps });
+                            post_end = Some((at + ahead, ps, clip));
+                            post = None;
+                        }
+                    }
                     self.steps.push(Step::Tris { first: t0 as i32, count: t1.saturating_sub(t0) as i32, through: through as i32, phong, clip, post });
                 }
                 continue;
@@ -1055,6 +1092,9 @@ impl Renderer {
                 _ => {}
             }
         }
+        if let Some((_, ps, pc)) = post_end {
+            self.steps.push(Step::PostEnd { post: ps, clip: pc });
+        }
     }
 
     fn set_clip(&self, c: &Clip) {
@@ -1174,8 +1214,35 @@ impl Renderer {
         let mut bound = 0u32;
         let mut depth_used = false;
         let mut meshes_drawn = false;
+        // a whole scene's passes (Step::PostBegin): the frame's framebuffer, and its depth's use
+        let mut post_frame: Option<(u32, bool)> = None;
         for st in steps.iter() {
             match st {
+                Step::PostBegin { post } => {
+                    let mut err = String::new();
+                    if let Some(f) = self.post.begin(v.width, v.height, post.dof > 0.0 || post.shafts > 0.0, &mut err) {
+                        post_frame = Some((self.fbo, depth_used));
+                        self.fbo = f;
+                        // the picture's own depth, cleared
+                        depth_used = false;
+                    }
+                    if !err.is_empty() {
+                        self.error = err;
+                    }
+                    self.set_viewport(v);
+                    self.shape_state(xf, aa);
+                    bound = 0;
+                }
+                Step::PostEnd { post, clip } => {
+                    if let Some((f, d)) = post_frame.take() {
+                        self.fbo = f;
+                        self.calls += self.post.finish(post, f, *clip);
+                        self.set_viewport(v);
+                        depth_used = d;
+                    }
+                    self.shape_state(xf, aa);
+                    bound = 0;
+                }
                 Step::Draw { tex, first, count, clip } => {
                     self.set_clip(clip);
                     if *tex != bound {
@@ -1803,5 +1870,35 @@ mod tests {
         assert_eq!(size_step(12.3), 12.5);
         assert_eq!(size_step(40.0), size_step(40.3));
         assert!((size_step(100.0) - 100.0).abs() < 2.5);
+    }
+    #[test]
+    fn a_scene_with_passes_takes_its_sky_and_splats_into_them() {
+        let mut r = Renderer::new();
+        let mut nums = Vec::new();
+        // a box of the game's, then the scene: its sky (a box), its layer with
+        // screen passes (bloom) and a box after it (a splat's place), then the game's box
+        nums.extend(cmd(0.0, 0.0, 0.0, 10.0, 10.0, 1.0, &[], 0.0));
+        let scene_at = nums.len();
+        nums.extend(cmd(0.0, 0.0, 0.0, 360.0, 640.0, 1.0, &[], 0.0));
+        let lay = nums.len();
+        let post = [1.0, 0.8, 0.8, 0.2, 5.0, 0.0, 1.0, 0.0, 0.5];
+        nums.extend(cmd(9.0, 0.0, 18.0, 0.0, 0.0, 1.0, &post, 0.0));
+        nums.extend(cmd(0.0, 5.0, 5.0, 10.0, 10.0, 1.0, &[], 0.0));
+        let end = nums.len();
+        nums[lay + 5] = (lay - scene_at) as f32;
+        nums[lay + 6] = (end - lay) as f32;
+        nums.extend(cmd(0.0, 20.0, 20.0, 10.0, 10.0, 1.0, &[], 0.0));
+        let tris = vec![0.0f32; 6 * 3];
+        r.render(&mut NoHost, &nums, &[], &tris, &[], &[], &view(), [0.0; 4]);
+        // the game's box and the sky would join one draw: split at the scene
+        let kinds: Vec<&str> = r.steps.iter().map(|s| match s {
+            Step::Draw { .. } => "draw",
+            Step::PostBegin { .. } => "begin",
+            Step::PostEnd { .. } => "end",
+            Step::Tris { post: None, .. } => "tris",
+            Step::Tris { .. } => "tris+post",
+            _ => "other",
+        }).collect();
+        assert_eq!(kinds, ["draw", "begin", "draw", "tris", "draw", "end", "draw"]);
     }
 }

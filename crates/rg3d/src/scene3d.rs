@@ -1640,6 +1640,8 @@ impl Fog {
 /// what is brighter than threshold (0…1, softened over knee) spreads over the
 /// screen, radius 1…6 halvings; `tonemap: "aces"`; `exposure`: a factor
 /// before it; `vignette: { amount, softness }` darkens the corners.
+/// The passes take the whole scene (`post_span`): its sky, stars, globes,
+/// 3D layer and splats, so a planet blooms and tone maps with its meshes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Post {
     pub bloom: f64,
@@ -2715,14 +2717,32 @@ impl Scene {
         (0..self.tris.len() / 18).find(|&c| self.tris[c * 18 + 2] >= 1.5).map(|c| c * 18 + self.through_back).unwrap_or(self.tris.len())
     }
 
+    /// With screen passes, the 3D layer command at `lay` (if one was written)
+    /// tells a GL host which of the scene's commands go into the passes'
+    /// picture: in its colour slots, how many numbers before it the scene
+    /// starts (the sky, stars and globes drawn first) and how many after it it
+    /// ends (the splats). A host that does not read them passes the layer alone.
+    fn post_span(&self, out: &mut DrawStream, scene_at: usize, lay: usize) {
+        if self.post.off() || out.nums.len() <= lay || out.nums[lay] != 9.0 {
+            return;
+        }
+        out.nums[lay + 5] = (lay - scene_at) as f32;
+        out.nums[lay + 6] = (out.nums.len() - lay) as f32;
+    }
+
     /// The scene without the labels.
     fn draw_shapes(&mut self, out: &mut DrawStream, w: f64, h: f64) {
+        // where the scene's commands start: with screen passes the sky, the
+        // stars, the globes and the splats go through them too (post_span)
+        let scene_at = out.nums.len();
         if self.gl && self.globe.is_none() && self.planets.is_empty() && self.stars.is_empty() {
             self.render_gl(w, h, true);
+            let lay = out.nums.len();
             if self.unified {
                 out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras(self.depth_range, self.sun_screen(w, h)));
             }
             self.render_splats(out, w, h);
+            self.post_span(out, scene_at, lay);
             return;
         }
         if let Some((top, bottom)) = self.sky {
@@ -2787,8 +2807,10 @@ impl Scene {
         if self.gl && self.unified {
             // the objects in front of the sky, the globes and the stars, depth-tested
             self.render_gl(w, h, false);
+            let lay = out.nums.len();
             out.scene_layer3d(0, if self.split_through { self.through_from() } else { self.tris.len() }, !self.ptris.is_empty(), !self.btris.is_empty() || !self.mtris.is_empty() || !self.mgpu.is_empty() || !self.gdraws.is_empty() || !self.cloudv.is_empty(), &self.post.extras(self.depth_range, self.sun_screen(w, h)));
             self.render_splats(out, w, h);
+            self.post_span(out, scene_at, lay);
             return;
         }
         let cam = eye;
