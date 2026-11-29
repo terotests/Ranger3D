@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "rg3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The 3D scene of RangerGames without the game engine: rg.three's scene graph, <scene3d> (React Three Fiber names), glTF, globes, particles, clouds, splats, fluid and XR eyes, written as a draw stream that rg_gl (or a host's painter) paints"
+
+[dependencies]
+rg_core = { path = "../rg_core" }
+rg_shader = { path = "../rg_shader" }
+rangerthree = { path = "../rg_three" }

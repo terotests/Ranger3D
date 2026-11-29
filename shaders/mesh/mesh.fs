@@ -1,0 +1,88 @@
+#version 300 es
+// Meshes through the mesh() hook (the engine's own: mesh.glsl; a game's:
+// rg.shader kind "mesh"). The hook gets the pixel's place in the world and
+// what the engine worked out at the corners, and returns the colour seen
+// (alpha is ignored: meshes are solid). Under water `lib/water.glsl` has the
+// engine's water as functions: the fog by the way, the surface seen from
+// below, caustics.
+precision highp float;
+precision highp int;
+in vec3 v_p; in vec3 v_n; in vec3 v_col; in vec3 v_base; in vec3 v_amb; in vec3 v_sun; in vec2 v_uv; in vec3 v_dk;
+in vec3 v_lc; in vec3 v_ld;
+#ifdef RG_SHADOW
+// the sun's shadow (mesh/gmesh.vs)
+in vec3 v_sc; in vec3 v_shc; in vec3 v_shd;
+#include "lib/shadowfs.glsl"
+#endif
+#ifdef RG_MV
+// both eyes in one pass: this view's eye, from gmesh.vs
+flat in vec3 v_eye;
+#define rg_eye v_eye
+#else
+uniform vec3 rg_eye;
+#endif
+// the water's time (rg.three scene { water: { time } }: the caustics and waves move by it), else 0
+uniform float rg_time;
+// the scene's water (rg.three scene { water }), rg_water 0 when there is none
+uniform float rg_water, rg_surface, rg_scatter, rg_caustics, rg_cscale;
+uniform vec3 rg_wcolor, rg_absorb, rg_sun, rg_suncol, rg_sky;
+// the object's picture (rg.three add { texture }), rg_textured 0 when it has none
+uniform sampler2D rg_tex;
+uniform float rg_textured;
+// the object's normal map (rg.three add { normalMap, normalScale }) and its scale, 0 when it has none
+uniform sampler2D rg_ntex;
+uniform float rg_bump;
+out vec4 o;
+// p: the pixel in the world; n: its normal (unit, towards the eye's side); col: the engine's
+// colour (lit at the corners, fogged); base: the object's colour; amb: light that is not the
+// sun; sun: the sun's light on it without caustics; eye; view: unit, eye to p; t: rg_time;
+// uv: the place on the object's picture; tex: the picture there (white without one);
+// dk: what a unit of base becomes in col (lit, fogged), for `textured`
+struct Mesh { vec3 p; vec3 n; vec3 col; vec3 base; vec3 amb; vec3 sun; vec3 eye; vec3 view; float t; vec2 uv; vec4 tex; vec3 dk; };
+// The engine's colour with the picture on it: col as if base were base * tex.
+vec3 textured(Mesh m) { return m.col + m.base * (m.tex.rgb - 1.0) * m.dk; }
+#include "lib/noise.glsl"
+#include "lib/light.glsl"
+#include "lib/water.glsl"
+#include "<hook>"
+// The normal map's normal at the pixel: its tangent frame from how the place
+// and the picture's places change across the pixel (no tangents in the mesh).
+// The picture's (0, 0) is its top left, so the map's green (up) is -v.
+vec3 bumped(vec3 n) {
+  vec3 tn = texture(rg_ntex, v_uv).xyz * 2.0 - 1.0;
+  tn.xy *= rg_bump;
+  vec3 q = v_p - rg_eye;
+  vec3 dp1 = dFdx(q), dp2 = dFdy(q);
+  vec2 du1 = dFdx(v_uv), du2 = dFdy(v_uv);
+  vec3 a = cross(dp2, n), b = cross(n, dp1);
+  vec3 t = a * du1.x + b * du2.x;
+  vec3 s = a * du1.y + b * du2.y;
+  float m = max(dot(t, t), dot(s, s));
+  if (!(m > 1e-30)) return n;
+  float k = inversesqrt(m);
+  return normalize(t * (k * tn.x) - s * (k * tn.y) + n * tn.z);
+}
+
+void main() {
+  vec3 n = normalize(v_n);
+  vec3 v = normalize(v_p - rg_eye);
+  vec4 tx = rg_textured > 0.5 ? texture(rg_tex, v_uv) : vec4(1.0);
+  vec3 col = v_col, dk = v_dk;
+#ifdef RG_SHADOW
+  float sh = 1.0 - rg_sunlit(v_sc);
+  col -= v_shc * sh;
+  dk -= v_shd * sh;
+#endif
+  if (rg_bump > 0.0) {
+    // the sun and lamps on the tilted normal instead of the smooth one
+    vec3 nb = bumped(n);
+    float ll = length(v_ld);
+    vec3 l = ll > 1e-12 ? v_ld / ll : n;
+    vec3 d = v_lc * (max(dot(nb, l), 0.0) - max(dot(n, l), 0.0));
+    col += v_base * d;
+    dk += d;
+    n = nb;
+  }
+  vec4 c = mesh(Mesh(v_p, n, col, v_base, v_amb, v_sun, rg_eye, v, rg_time, v_uv, tx, dk));
+  o = vec4(c.rgb, 1.0);
+}

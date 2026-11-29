@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Ranger3D: the 3D core of RangerGames as its own repository, so that
+# RangerGames (games on web, Android, Quest) and Sliqtly (3D in presentations)
+# share one 3D stack.
+#
+#   crates/rg_core    portable core in Ranger's strict Rust subset: JSON, VFS,
+#                     clock, animations, easing, input events
+#   crates/rg_shader  the GLSL (shaders/): built-in sources, library, assembler
+#   crates/rg_gl      the draw stream painted with WebGL2 / OpenGL ES 3
+#   crates/rg_three   terotests/RangerThree's three crate built against our Ranger
+#   crates/rg3d       the 3D scene: rg.three scene graph (scene3d), <scene3d>
+#                     fiber, glTF, globes, particles, clouds, splats, fluid, XR,
+#                     and the draw stream they write
+#
+# .deps/ is filled by scripts/setup.sh (Ranger, RangerThree).
+
+[workspace]
+resolver = "2"
+members = ["crates/rg_core", "crates/rg_shader", "crates/rg_gl", "crates/rg_three", "crates/rg3d"]
+exclude = [".deps"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+# One `ranger` crate for everything: the checkout scripts/setup.sh pins.
+# A workspace that uses these crates (RangerGames) patches it the same way.
+[patch."https://github.com/terotests/Ranger.git"]
+ranger = { path = ".deps/Ranger/runtime/rust/ranger" }
+
+[profile.dev]
+overflow-checks = false
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+overflow-checks = false
+debug = false
+panic = "abort"
