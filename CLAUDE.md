@@ -4,3 +4,4 @@
 - RangerGames käyttää tätä `.deps/Ranger3D`:n kautta pinnattuna revisiona (`R3D_REV` RangerGamesin `scripts/setup.sh`:ssä). Muutoksen jälkeen RangerGamesiin tehdään PR, joka nostaa revision, ja RangerGamesin testit (`cargo test -p rg_engine`, `rg_cli test games`) ajetaan sitä vasten.
 - `crates/rg_core` pysyy Rangerin tiukassa Rust-osajoukossa: `scripts/check-ranger.sh`.
 - Puhelimen (Android, GLES 3) ja Questin build ei saa rikkoutua: `cargo check --target aarch64-linux-android -p rg_android` RangerGamesissa.
+- Renderöintimuutoksen (rg_gl, shaderit, rg3d) näkee heti oikeana GL-kuvana RangerGamesin CLI:llä: `RANGER3D_DIR=../Ranger3D scripts/setup.sh`, sitten RangerGamesissa `cargo build --release -p rg_cli` ja `target/release/rg shot games <peli> --at 2 --out /tmp/a.png` (ennen/jälkeen: `rg compare`). Pilvessä GL on Mesa llvmpipe (kuva oikein, ajat eivät), Macilla ANGLE/Metal (oikeat GPU-ajat, `--bench 120`). Ohje: RangerGamesin `docs/cli.md`.
