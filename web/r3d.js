@@ -57,6 +57,14 @@ function wasi(onOutput) {
       environ_sizes_get(count, size) { view().setUint32(count, 0, true); view().setUint32(size, 0, true); return 0; },
       environ_get() { return 0; },
       proc_exit(code) { throw new Error("rg3d exit " + code); },
+      // newer Rust std asks the clock (Instant / SystemTime)
+      clock_time_get(id, _precision, out) {
+        const ms = id === 0 ? Date.now() : performance.now();
+        view().setBigUint64(out, BigInt(Math.round(ms * 1e6)), true);
+        return 0;
+      },
+      clock_res_get(_id, out) { view().setBigUint64(out, 1000n, true); return 0; },
+      sched_yield() { return 0; },
     },
   };
 }
@@ -269,7 +277,12 @@ export async function loadRanger3D(wasm, { canvas, image = null, log = (fd, line
   const w = wasi(log);
   const imports = { wasi_snapshot_preview1: w.imports, gl: glImports(self), rghost: hostImports(self, image) };
   const bytes = typeof wasm === "string" ? await (await fetch(wasm)).arrayBuffer() : wasm;
-  const { instance } = await WebAssembly.instantiate(bytes, imports);
+  const module = await WebAssembly.compile(bytes);
+  // any other WASI call a Rust version may pull in answers ENOSYS (52)
+  for (const im of WebAssembly.Module.imports(module)) {
+    if (im.module === "wasi_snapshot_preview1" && im.kind === "function" && !imports.wasi_snapshot_preview1[im.name]) imports.wasi_snapshot_preview1[im.name] = () => 52;
+  }
+  const instance = await WebAssembly.instantiate(module, imports);
   const x = instance.exports;
   self.memory = x.memory;
   w.setMemory(x.memory);
