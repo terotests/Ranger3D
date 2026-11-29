@@ -63,6 +63,10 @@ pub struct GDraw {
     /// the normal map (`normalMap`, "" none) by the same places, and `normalScale`
     pub normal_map: String,
     pub normal_k: f32,
+    /// per instance: the colours times `tint`, and the places plus `uvo`'s
+    /// u, v; `uvo[2]` 1: the picture by the world's places (`uvMode: "world"`)
+    pub tint: [f32; 3],
+    pub uvo: [f32; 3],
     /// GPU particles (scene3d.rs "particles"): `mesh` is then their random
     /// numbers (`PSTRIDE` each), `m`'s place the object's, and these the
     /// numbers of shaders/particles/particles.vs's `rg_pu`
