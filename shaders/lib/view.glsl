@@ -34,7 +34,7 @@ uniform vec4 xf;
 uniform vec3 rg_vr, rg_vu, rg_vf;
 uniform vec4 rg_proj;   // focal, cx, cy, 0
 uniform vec4 rg_depth;  // dn, df
-uniform vec4 rg_fog;    // on (1), near, far
+uniform vec4 rg_fog;    // mode (0 none, 1 linear, 2 exp, 3 exp2), near or density, far or height, thinning (lib/fog.glsl)
 uniform vec3 rg_fogc;
 // lights: 5 vec4 each (gpu.rs GLIGHT): place or way + kind (0 ambient, 1
 // directional, 2 lamp, 3 env), colour + intensity, range + cone cos + cone,

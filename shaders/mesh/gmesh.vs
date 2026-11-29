@@ -34,6 +34,10 @@ out vec3 v_p; out vec3 v_n; out vec3 v_col; out vec3 v_base; out vec3 v_amb; out
 // for a normal map (mesh.fs): the sun's and lamps' light before n . l (through
 // the fog) and the way it mostly comes from (weighted by brightness)
 out vec3 v_lc; out vec3 v_ld;
+// the air per pixel (lib/fog.glsl): the scene's fog, its colour and the eye's
+// height, v_fq the corner from the eye; v_fog.x 0 when the corners carry it
+// (under water, or no fog)
+out vec3 v_fq; flat out vec4 v_fog; flat out vec3 v_fogc; flat out float v_fey;
 #ifdef RG_SHADOW
 // the sun's shadow (lib/shadow.glsl): the corner on the map (0..1), what the
 // shadowing sun gives its colour (lit, through the fog; taken off in shadow)
@@ -56,6 +60,14 @@ void main() {
   float lit = a_su.x;
   vec3 k, fadd;
   fog_at(lq, k, fadd);
+  // the air goes per pixel (mesh.fs, plain.fs): a big face fogged at its
+  // corners alone shows the fog bent along its diagonal
+  bool px = rg_water < 0.5 && rg_fog.x > 0.5;
+  if (px) { k = vec3(1.0); fadd = vec3(0.0); }
+  v_fog = px ? rg_fog : vec4(0.0);
+  v_fogc = rg_fogc;
+  v_fey = rg_eye.y;
+  v_fq = lq;
   vec3 rest = vec3(0.0), sunl = vec3(0.0), glint = vec3(0.0);
   // (the sun's and lamps' light before n . l, and their ways weighted by it)
   vec3 sc = vec3(0.0), sd = vec3(0.0), lcl = vec3(0.0), ld = vec3(0.0);

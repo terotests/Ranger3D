@@ -9,6 +9,8 @@ precision highp float;
 precision highp int;
 in vec3 v_p; in vec3 v_n; in vec3 v_col; in vec3 v_base; in vec3 v_amb; in vec3 v_sun; in vec2 v_uv; in vec3 v_dk;
 in vec3 v_lc; in vec3 v_ld;
+// the air per pixel (gmesh.vs; v_fog.x 0: the corners carried it)
+in vec3 v_fq; flat in vec4 v_fog; flat in vec3 v_fogc; flat in float v_fey;
 #ifdef RG_SHADOW
 // the sun's shadow (mesh/gmesh.vs)
 in vec3 v_sc; in vec3 v_shc; in vec3 v_shd;
@@ -44,6 +46,7 @@ vec3 textured(Mesh m) { return m.col + m.base * (m.tex.rgb - 1.0) * m.dk; }
 #include "lib/noise.glsl"
 #include "lib/light.glsl"
 #include "lib/water.glsl"
+#include "lib/fog.glsl"
 #include "<hook>"
 // The normal map's normal at the pixel: its tangent frame from how the place
 // and the picture's places change across the pixel (no tangents in the mesh).
@@ -82,6 +85,12 @@ void main() {
     col += v_base * d;
     dk += d;
     n = nb;
+  }
+  if (v_fog.x > 0.5) {
+    vec3 fk, fa;
+    rg_fog_mix(v_fq, v_fey, v_fog, v_fogc, fk, fa);
+    col = col * fk + fa;
+    dk *= fk;
   }
   vec4 c = mesh(Mesh(v_p, n, col, v_base, v_amb, v_sun, rg_eye, v, rg_time, v_uv, tx, dk));
   o = vec4(c.rgb, 1.0);
