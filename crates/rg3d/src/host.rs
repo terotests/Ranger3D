@@ -30,6 +30,10 @@ pub struct Host {
     tree: Json,
     /// GL output (triangles in `tris`) or polygons in the stream
     pub gl: bool,
+    /// the frame is painted whole by rg_gl (the stream's kind 9 places the
+    /// triangles; GPU meshes, shadows, out-of-focus objects, hooks on the
+    /// GPU), as RangerGames' engine does with `gl_all`; needs `gl`
+    pub unified: bool,
     /// the last frame: the draw stream and (with `gl`) the triangles
     pub draw: DrawStream,
     pub tris: Vec<f32>,
@@ -37,7 +41,7 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Host {
-        Host { vfs: Vfs::new(), dir: "/".into(), world: World::new(), scene: Scene::new(), tree: Json::Null, gl: false, draw: DrawStream::new(), tris: Vec::new() }
+        Host { vfs: Vfs::new(), dir: "/".into(), world: World::new(), scene: Scene::new(), tree: Json::Null, gl: false, unified: false, draw: DrawStream::new(), tris: Vec::new() }
     }
 
     pub fn add_file(&mut self, path: &str, data: Vec<u8>) {
@@ -59,14 +63,30 @@ impl Host {
         self.scene.advance(dt);
         self.draw = DrawStream::new();
         self.tris.clear();
+        let all = self.gl && self.unified;
         self.scene.gl = self.gl;
+        self.scene.unified = all;
+        self.scene.mesh_ok = all;
+        self.scene.blur_ok = all;
+        self.scene.mesh_gpu = all;
+        self.scene.gpu_ok = all;
+        self.scene.split_through = all && !self.tree.is_null();
         self.scene.render(&mut self.draw, w, h);
+        let t0 = self.scene.tris.len();
         // the world reads models from our files only during the render
         self.world.vfs = &self.vfs as *const Vfs;
         self.world.dir = self.dir.clone();
         let tree = self.tree.clone();
         self.world.render(&tree, w, h, self.gl, &mut self.draw, &mut self.scene.tris);
         self.world.vfs = std::ptr::null();
+        if all {
+            // where the triangles go: the JSX world's, then the scene's see-through ones
+            self.draw.layer3d(t0, self.scene.tris.len());
+            if self.scene.split_through {
+                let from = self.scene.through_from().min(t0);
+                self.draw.layer3d(from, t0);
+            }
+        }
         self.tris = std::mem::take(&mut self.scene.tris);
     }
 

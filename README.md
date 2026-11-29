@@ -24,7 +24,30 @@ gets a draw stream, triangles and GPU draws that `rg_gl` paints.
 scripts/setup.sh          # .deps/Ranger, .deps/RangerThree at pinned revisions
 cargo test --workspace
 scripts/check-ranger.sh   # rg_core still in Ranger's subset (needs node)
+scripts/build-web.sh      # dist/web/rg3d.wasm + r3d.js (the page's side)
+node tests/web.mjs        # the web build painted in headless Chromium (playwright)
 ```
+
+## In a web page
+
+`web/r3d.js` loads `rg3d.wasm` and paints with WebGL2 through `rg_gl`: the
+`<scene3d>` tree, the `rg.three` scene graph (GPU meshes, the sun's shadow
+map, particles, clouds, out-of-focus objects) and text, on a see-through
+canvas. One WebGL2 context per page; each world is a handle drawn into it
+in turn.
+
+```js
+import { loadRanger3D } from "./r3d.js";
+const r3d = await loadRanger3D("rg3d.wasm", { canvas, image: (src) => pictures.get(src) ?? null });
+const w = r3d.world();
+w.setScene({ t: "scene3d", a: {}, c: [ /* {t, a: {props}, c: [children]} */ ] });
+w.patch("add", { id: "box", shape: "box", size: [1, 1, 1], color: "#3366ff" });
+w.draw(800, 450, devicePixelRatio, dt);   // into the canvas; copy it out with drawImage
+w.pick(x, y);                             // [{id, name, distance, point, normal}]
+```
+
+Globes (`rg.three("planet")`) are not painted on this path yet: RangerGames
+draws them with its page's own canvas painter.
 
 ## Used by
 
@@ -41,7 +64,7 @@ V1 (this repository's start): the crates above moved out of RangerGames
 unchanged, plus the host API for non-game hosts (`rg3d::host`: `set_scene`,
 `patch`, `frame(w, h, dt)`, `pick(x, y)`, `still(w, h)`) and its C ABI
 (`rg3d_c`; `cargo build --release --target wasm32-wasip1 -p rg3d_c` gives a
-~1 MB module). Next: screen-space passes in rg_gl (bloom, depth-based depth of
+~1.3 MB module with rg_gl), and the page's side `web/r3d.js`. Next: screen-space passes in rg_gl (bloom, depth-based depth of
 field, per-pixel exponential and height fog, light shafts), then V2: Sliqtly
 draws its `<scene3d>` programs with rg3d_c.
 

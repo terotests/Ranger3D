@@ -13,3 +13,4 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 rg3d = { path = "../rg3d" }
 rg_core = { path = "../rg_core" }
+rg_gl = { path = "../rg_gl" }
