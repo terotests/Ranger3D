@@ -249,8 +249,9 @@ pub struct Renderer {
     pub vertex_count: u32,
     /// the shaders' compile errors, when !ok
     pub error: String,
-    /// the framebuffer `render` paints into (0: the window; VR: the panel's)
-    fbo: u32,
+    /// the framebuffer `render` paints into (0: the window; VR: the panel's;
+    /// rg shot: a multisampled one of its own)
+    pub fbo: u32,
     /// VR: the part of `fbo` that `render` paints (x, y, w, h from the bottom
     /// left; None: all of it, `View::width` × `height`)
     port: Option<[i32; 4]>,
