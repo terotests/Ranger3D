@@ -12,6 +12,7 @@ other targets.
 | `crates/rg_shader` + `shaders/` | the GLSL: built-in stages, `lib/*.glsl`, the assembler (`#include`, host defines), game hooks |
 | `crates/rg_gl` | the draw stream painted with WebGL2 / OpenGL ES 3 in one surface |
 | `crates/rg_three` | [RangerThree](https://github.com/terotests/RangerThree)'s `three` crate built against our Ranger |
+| `crates/rg3d_c` | `rg3d::host::Host` behind a C ABI: a WebAssembly module (Sliqtly) or a native library (`r3d_new`, `r3d_set_scene`, `r3d_patch`, `r3d_frame`, `r3d_pick` …) |
 | `crates/rg3d` | the 3D scene: `rg.three` scene graph (`scene3d`), `<scene3d>` fiber (React Three Fiber names), glTF, globes, particles, clouds, splats, fluid, XR eyes, and the draw stream they write |
 
 Nothing here knows about CErXes, EVG or games. A host sends JSON commands and
@@ -37,8 +38,11 @@ scripts/check-ranger.sh   # rg_core still in Ranger's subset (needs node)
 ## Plan
 
 V1 (this repository's start): the crates above moved out of RangerGames
-unchanged. Next in V1: a small host API for non-game hosts (`set_scene`,
-`patch`, `frame(w, h, t)`, `pick(x, y)`, `still(w, h)`) as a wasm + C ABI
-crate. Then V2: Sliqtly draws its `<scene3d>` programs with it.
+unchanged, plus the host API for non-game hosts (`rg3d::host`: `set_scene`,
+`patch`, `frame(w, h, dt)`, `pick(x, y)`, `still(w, h)`) and its C ABI
+(`rg3d_c`; `cargo build --release --target wasm32-wasip1 -p rg3d_c` gives a
+~1 MB module). Next: screen-space passes in rg_gl (bloom, depth-based depth of
+field, per-pixel exponential and height fog, light shafts), then V2: Sliqtly
+draws its `<scene3d>` programs with rg3d_c.
 
 License: AGPL-3.0-or-later (`crates/rg_three`'s RangerThree code: MIT).

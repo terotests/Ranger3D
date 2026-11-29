@@ -11,13 +11,14 @@
 #   crates/rg_three   terotests/RangerThree's three crate built against our Ranger
 #   crates/rg3d       the 3D scene: rg.three scene graph (scene3d), <scene3d>
 #                     fiber, glTF, globes, particles, clouds, splats, fluid, XR,
-#                     and the draw stream they write
+#                     and the draw stream they write; host.rs = API for non-game hosts
+#   crates/rg3d_c     rg3d's Host behind a C ABI (WebAssembly for Sliqtly, native C/C++)
 #
 # .deps/ is filled by scripts/setup.sh (Ranger, RangerThree).
 
 [workspace]
 resolver = "2"
-members = ["crates/rg_core", "crates/rg_shader", "crates/rg_gl", "crates/rg_three", "crates/rg3d"]
+members = ["crates/rg_core", "crates/rg_shader", "crates/rg_gl", "crates/rg_three", "crates/rg3d", "crates/rg3d_c"]
 exclude = [".deps"]
 
 [workspace.package]

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "rg3d_c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "rg3d's Host behind a C ABI: a WebAssembly module (wasm32-unknown-unknown / wasip1) for browsers (Sliqtly), or a native cdylib / staticlib for C and C++ hosts"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+rg3d = { path = "../rg3d" }
+rg_core = { path = "../rg_core" }

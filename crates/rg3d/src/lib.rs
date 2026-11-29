@@ -21,6 +21,7 @@ pub mod fiber;
 pub mod fluid;
 pub mod globe;
 pub mod gltf;
+pub mod host;
 pub mod heights;
 pub mod lod;
 pub mod motion;
