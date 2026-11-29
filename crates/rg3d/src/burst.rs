@@ -43,6 +43,9 @@ pub struct Burst {
     pub streak: f64,
     /// the distance from the start at which a spark is half its size (0: no shrinking)
     far: f64,
+    /// `maxPx`: the most a spark's half width is on the screen, pixels (40): small for
+    /// sparks that stay thin lines when they pass close by the eye
+    pub max_px: f64,
     /// pieces a spark breaks into, when (a share of its life), how fast they part
     split: usize,
     split_at: (f64, f64),
@@ -122,6 +125,7 @@ impl Burst {
             size: num2(&a.get("size"), (0.02, 0.01)),
             streak: a.get("streak").as_num(0.0).max(0.0),
             far: a.get("far").as_num(0.0).max(0.0),
+            max_px: a.get("maxPx").as_num(40.0).clamp(0.5, 40.0),
             split: (a.get("split").as_num(0.0).max(0.0) as usize).min(8),
             split_at: {
                 let s = num2(&a.get("splitAt"), (0.3, 0.6));

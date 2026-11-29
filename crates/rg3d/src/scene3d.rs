@@ -54,7 +54,8 @@
 //!                                               // palette: colours over a life, bright, seed;
 //!                                               // streak: s (thin triangles along the motion, the
 //!                                               // tail where it was s ago, fading), far: d (half
-//!                                               // the size at d from the start), split: n,
+//!                                               // the size at d from the start), maxPx: the most
+//!                                               // a spark's half width on the screen (40), split: n,
 //!                                               // splitAt: [min, max] (share of a life),
 //!                                               // splitSpeed (sparks break into n pieces);
 //!                                               // set { id, time } the seconds since it went off
@@ -329,6 +330,11 @@ fn tri_mesh(a: &Json) -> Mesh {
             m.cols.push(cols_in.get(i).map(|x| color(x, fallback)).unwrap_or(fallback));
         }
         m.glow.push(glow_in.binary_search(&i).is_ok());
+    }
+    // (no glowing face: no list, so that a smooth mesh given in numbers takes the
+    // quick ways a baked one does)
+    if !m.glow.iter().any(|g| *g) {
+        m.glow.clear();
     }
     m
 }
@@ -920,12 +926,13 @@ struct Obj {
 }
 
 /// See `Scene::mgpu`.
-pub type GpuMesh = (String, String, u64, u64, std::rc::Rc<Vec<f32>>, std::rc::Rc<Vec<u32>>, [f32; GPU_VIEW]);
+pub type GpuMesh = (String, String, u64, u64, std::rc::Rc<Vec<f32>>, std::rc::Rc<Vec<u32>>, [f32; GPU_VIEW], String);
 
 /// Floats a corner of `Scene::mgpu`, in the mesh's own frame (sized, not
 /// turned): the place from its middle x y z, the smooth normal, the colour,
-/// then its 16 horizon bytes (`horizon_light`) in four floats' bits, 0 without.
-pub const GPU_STRIDE: usize = 13;
+/// its 16 horizon bytes (`horizon_light`) in four floats' bits, 0 without, then
+/// its place on the object's picture u, v (times `textureRepeat`; 0 without).
+pub const GPU_STRIDE: usize = 15;
 
 /// Floats of an `mgpu` mesh's view (rg_gl meshes.rs, mesh/mesh_gpu.vs's uniforms):
 /// 0 the view's rows times the turn (9), 9 the middle in view space (worked out in
@@ -934,8 +941,9 @@ pub const GPU_STRIDE: usize = 13;
 /// 1/z between dn and df, less the layer's bias), 17 the turn's rows (9), 26 the
 /// place, 29 the ambient light, 32 the strongest directional light's way in the
 /// mesh's frame and 1 when the mesh has horizons, 36 four directional lights:
-/// way, colour times intensity (zero where there are fewer).
-pub const GPU_VIEW: usize = 60;
+/// way, colour times intensity (zero where there are fewer), 60: 1 when the
+/// corners have places on a picture (the hook's `tex` and `dk`).
+pub const GPU_VIEW: usize = 61;
 
 /// (numbers for `mgpu`: objects and versions, never the same twice)
 static GPU_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -993,6 +1001,9 @@ fn gpu_corners(o: &Obj) -> (Vec<f32>, Vec<u32>) {
             let b = if hz { [o.mesh.horizon[i][k * 4], o.mesh.horizon[i][k * 4 + 1], o.mesh.horizon[i][k * 4 + 2], o.mesh.horizon[i][k * 4 + 3]] } else { [0; 4] };
             out.push(f32::from_bits(u32::from_le_bytes(b)));
         }
+        let uv = if o.mesh.uvs.len() == nv { o.mesh.uvs[i] } else { [0.0; 2] };
+        out.push((uv[0] as f64 * o.uv_scale[0]) as f32);
+        out.push((uv[1] as f64 * o.uv_scale[1]) as f32);
     }
     (out, idx)
 }
@@ -1184,22 +1195,31 @@ const DUST_LUMPS: usize = 5;
 /// a cloud of dust that breaks up and turns (Tero: Chicxulub's debris).
 /// pf: x y z r alpha bright seed age; v: the centre in view space.
 fn dust_rings(v: V3, pf: &[f64], focal: f64, w: f64, h: f64, near: f64) -> Vec<(Vec<f64>, f64)> {
-    let (r, seed, age) = (pf[3], pf[6], pf[7].clamp(0.0, 1.0));
     let mut out = Vec::new();
-    let spin = 1.0 + 2.5 * seed.fract();
-    for j in 0..DUST_LUMPS {
-        let hj = ((seed * 7.31 + j as f64 * 3.17).sin() * 43758.5453).fract().abs();
-        let th = seed * std::f64::consts::TAU + j as f64 * std::f64::consts::TAU / DUST_LUMPS as f64 + age * spin * std::f64::consts::TAU;
-        let d = r * (0.18 + 0.75 * age) * (0.6 + 0.6 * hj);
-        let lr = r * (0.62 - 0.3 * age) * (0.75 + 0.5 * hj);
-        let c = [v[0] + th.cos() * d, v[1] + th.sin() * d, v[2]];
-        let fade = (1.0 - 0.55 * age) * (0.7 + 0.3 * hj);
+    for (c, lr, fade) in dust_lumps(v, pf) {
         for (pts, k) in puff_rings_of(c, lr, focal, w, h, near, &DUST_RINGS) {
             out.push((pts, k * fade));
         }
     }
     out
 }
+
+/// The lumps of a "dust" puff: (centre in view space, radius, how much of its alpha).
+fn dust_lumps(v: V3, pf: &[f64]) -> Vec<(V3, f64, f64)> {
+    let (r, seed, age) = (pf[3], pf[6], pf[7].clamp(0.0, 1.0));
+    let spin = 1.0 + 2.5 * seed.fract();
+    (0..DUST_LUMPS).map(|j| {
+        let hj = ((seed * 7.31 + j as f64 * 3.17).sin() * 43758.5453).fract().abs();
+        let th = seed * std::f64::consts::TAU + j as f64 * std::f64::consts::TAU / DUST_LUMPS as f64 + age * spin * std::f64::consts::TAU;
+        let d = r * (0.18 + 0.75 * age) * (0.6 + 0.6 * hj);
+        let lr = r * (0.62 - 0.3 * age) * (0.75 + 0.5 * hj);
+        ([v[0] + th.cos() * d, v[1] + th.sin() * d, v[2]], lr, (1.0 - 0.55 * age) * (0.7 + 0.3 * hj))
+    }).collect()
+}
+
+/// A soft disc's alpha for a dust lump's: as much light in all as DUST_RINGS'
+/// two rings give (0.58 of the alpha on the average; a soft disc gives 0.51).
+const DUST_SOFT: f64 = 1.14;
 
 fn puff_rings_of(v: V3, r: f64, focal: f64, w: f64, h: f64, near: f64, set: &[(f64, f64)]) -> Vec<(Vec<f64>, f64)> {
     if v[2] < near + r * 0.5 {
@@ -1235,7 +1255,7 @@ fn puff_disc(v: V3, r: f64, focal: f64, w: f64, h: f64, near: f64) -> Option<Vec
     if pr < 3.0 || cx + pr < 0.0 || cy + pr < 0.0 || cx - pr > w || cy - pr > h {
         return None;
     }
-    let sides = (8.0 + pr / 5.0).clamp(8.0, 20.0) as usize;
+    let sides = (8.0 + pr / 5.0).clamp(8.0, 32.0) as usize;
     let mut pts = Vec::with_capacity(sides * 2);
     for i in 0..sides {
         let t = i as f64 / sides as f64 * std::f64::consts::TAU;
@@ -1706,16 +1726,17 @@ impl Planet {
 /// and how bright it is. A square, or along its motion a thin kite: the tip
 /// ahead, the head's sides, the tail (0: it fades out to there). A spark
 /// smaller than half a pixel stays half a pixel and is dimmer by its area;
-/// a long streak is dimmer, as a moving light is spread over its path.
+/// a long streak is dimmer, as a moving light is spread over its path. `max_px`:
+/// the most its half width is (the burst's `maxPx`).
 /// None: off the screen.
-fn spark_shape(vh: V3, vt: Option<V3>, size: f64, focal: f64, w: f64, h: f64, near: f64) -> Option<([[f64; 2]; 4], [f64; 4], f64)> {
+fn spark_shape(vh: V3, vt: Option<V3>, size: f64, focal: f64, w: f64, h: f64, near: f64, max_px: f64) -> Option<([[f64; 2]; 4], [f64; 4], f64)> {
     let mut px = size * focal / vh[2];
     let mut bright = 1.0;
     if px < 0.5 {
         bright = (px / 0.5) * (px / 0.5);
         px = 0.5;
     }
-    let px = px.min(40.0);
+    let px = px.min(max_px);
     let x = w / 2.0 + vh[0] / vh[2] * focal;
     let y = h / 2.0 - vh[1] / vh[2] * focal;
     if let Some(t) = vt.filter(|t| t[2] >= near) {
@@ -1729,6 +1750,9 @@ fn spark_shape(vh: V3, vt: Option<V3>, size: f64, focal: f64, w: f64, h: f64, ne
             if (x.max(tx) < -px) || (y.max(ty) < -px) || (x.min(tx) > w + px) || (y.min(ty) > h + px) {
                 return None;
             }
+            // a short streak is thin: at most a fifth of its length to a side (a
+            // short wide kite is a triangle on the screen)
+            let px = px.min(l / 5.0).max(0.5);
             let (qx, qy) = (-ny * px, nx * px);
             let pts = [[x + nx * px, y + ny * px], [x + qx, y + qy], [tx, ty], [x - qx, y - qy]];
             return Some((pts, [1.0, 1.0, 0.0, 1.0], bright * (3.0 * px / l).sqrt().min(1.0)));
@@ -1738,6 +1762,19 @@ fn spark_shape(vh: V3, vt: Option<V3>, size: f64, focal: f64, w: f64, h: f64, ne
         return None;
     }
     Some(([[x - px, y - px], [x + px, y - px], [x + px, y + px], [x - px, y + px]], [1.0; 4], bright))
+}
+
+/// How much of a streaked spark at `v` (eye space) is left when the eye is
+/// close to it: a streak longer than half its distance from the eye is a line
+/// across the whole view (and in VR at a different place in each eye), so it
+/// fades out from a quarter and is gone at a half. 1 without a streak.
+fn streak_near(v: V3, vel: V3, streak: f64) -> f64 {
+    if streak <= 0.0 {
+        return 1.0;
+    }
+    let len = dot(vel, vel).sqrt() * streak;
+    let dist = dot(v, v).sqrt();
+    (2.0 - 4.0 * len / dist.max(1e-9)).clamp(0.0, 1.0)
 }
 
 /// A burst particle's colour bucket: 5 bits a channel (the painter draws one
@@ -2625,6 +2662,7 @@ impl Scene {
                 let discs: Vec<(V3, f64)> = self.planets.iter().map(|p| (to_view(p.pos), p.r)).collect();
                 let mut buckets: Vec<(u32, V3, Vec<f32>, Vec<f32>)> = Vec::new();
                 let streak = b.streak;
+                let max_px = b.max_px;
                 b.each(|lp, lv, size, c| {
                     let wp = add(o.pos, lp);
                     let v = to_view(wp);
@@ -2632,12 +2670,16 @@ impl Scene {
                         return;
                     }
                     let vt = if streak > 0.0 { Some(to_view(sub(wp, mul(lv, streak)))) } else { None };
-                    let (pts, wts, k) = match spark_shape(v, vt, size, focal, w, h, near) {
+                    let near_k = streak_near(v, lv, streak);
+                    if near_k <= 0.0 {
+                        return;
+                    }
+                    let (pts, wts, k) = match spark_shape(v, vt, size, focal, w, h, near, max_px) {
                         Some(s) => s,
                         None => return,
                     };
                     // one colour a path: a streak's fading tail as half its light
-                    let k = if wts[2] < 0.5 { k * 0.6 } else { k };
+                    let k = if wts[2] < 0.5 { k * 0.6 } else { k } * near_k;
                     let rgb = mul(self.fogged_at(c, wp), k);
                     let key = burst_key(rgb);
                     let k = match buckets.iter().position(|e| e.0 == key) {
@@ -2756,6 +2798,13 @@ impl Scene {
 
     /// Whether an object's picture is drawn on it (it has one and its corners'
     /// places on it).
+    /// The picture bound for a hooked object ("" none): one drawn by its corners'
+    /// places, and any `texture` of an object with a game's hook (the hook
+    /// samples `rg_tex` by places of its own, as a rock does from three sides).
+    fn hook_picture<'a>(&self, o: &'a Obj) -> &'a str {
+        if Self::textured(o) || (!o.texture.is_empty() && !self.shader_key(&o.shader).is_empty()) { o.texture.as_str() } else { "" }
+    }
+
     fn textured(o: &Obj) -> bool {
         !o.texture.is_empty() && !o.mesh.uvs.is_empty() && o.mesh.uvs.len() == o.mesh.verts.len()
     }
@@ -3538,7 +3587,8 @@ impl Scene {
                     hook,
                     key: key.to_string(),
                     uniforms: if hook { o.uniforms.clone() } else { String::new() },
-                    texture: if hook && Self::textured(o) { o.texture.clone() } else { String::new() },
+                    // (a game's hook has its picture without places too: it samples it by its own)
+                    texture: if hook { self.hook_picture(o).to_string() } else { String::new() },
                     uv: [o.uv_scale[0] as f32, o.uv_scale[1] as f32],
                     normal_map: if hook && Self::bumped(o) { o.normal_map.clone() } else { String::new() },
                     normal_k: o.normal_k as f32,
@@ -3579,8 +3629,29 @@ impl Scene {
                         continue;
                     }
                 }
-                let rings = if o.dust { dust_rings(v, pf, focal, cx * 2.0, cy * 2.0, near) } else { puff_rings(v, pf[3], focal, cx * 2.0, cy * 2.0, near) };
-                for (pts, k) in rings {
+                if o.dust {
+                    // each lump a soft disc: the rings' steps and corners showed on a
+                    // veil thousands of km wide (Tero, Chicxulub from far in VR)
+                    for (c, lr, fade) in dust_lumps(v, pf) {
+                        // laid at its near side: a flat disc at its middle's depth, half
+                        // of it under the ground, was cut by the globe along the facets
+                        // of its depth, in steps that turned with the head (Quest v101)
+                        let dz = d((c[2] - lr).max(near)) + 2.0;
+                        if let Some(pts) = puff_disc(c, lr, focal, cx * 2.0, cy * 2.0, near) {
+                            let a = (pf[4] * fade * DUST_SOFT * o.opacity).clamp(0.0, 1.0);
+                            let corners: Vec<V3> = pts.chunks_exact(2).map(|p| [p[0], p[1], dz]).collect();
+                            glow.push((v[2], corners, mul(rgb, a), true));
+                        } else {
+                            for (pts, k) in puff_rings_of(c, lr, focal, cx * 2.0, cy * 2.0, near, &DUST_RINGS) {
+                                let a = (pf[4] * k * fade * o.opacity).clamp(0.0, 1.0);
+                                let corners: Vec<V3> = pts.chunks_exact(2).map(|p| [p[0], p[1], dz]).collect();
+                                glow.push((v[2], corners, mul(rgb, a), false));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (pts, k) in puff_rings(v, pf[3], focal, cx * 2.0, cy * 2.0, near) {
                     let a = (pf[4] * k * o.opacity).clamp(0.0, 1.0);
                     let corners: Vec<V3> = pts.chunks_exact(2).map(|p| [p[0], p[1], dz]).collect();
                     glow.push((v[2], corners, mul(rgb, a), false));
@@ -3590,6 +3661,7 @@ impl Scene {
             if let Some(b) = o.burst.as_ref().filter(|b| !(b.glow && self.splats_ok)) {
                 let discs: Vec<(V3, f64)> = self.planets.iter().map(|p| (to_view(p.pos), p.r)).collect();
                 let streak = b.streak;
+                let max_px = b.max_px;
                 b.each(|lp, lv, size, c| {
                     let wp = add(o.pos, lp);
                     let v = to_view(wp);
@@ -3597,12 +3669,16 @@ impl Scene {
                         return;
                     }
                     let vt = if streak > 0.0 { Some(to_view(sub(wp, mul(lv, streak)))) } else { None };
-                    let (pts, wts, k) = match spark_shape(v, vt, size, focal, cx * 2.0, cy * 2.0, near) {
+                    let near_k = streak_near(v, lv, streak);
+                    if near_k <= 0.0 {
+                        return;
+                    }
+                    let (pts, wts, k) = match spark_shape(v, vt, size, focal, cx * 2.0, cy * 2.0, near, max_px) {
                         Some(s) => s,
                         None => return,
                     };
                     let dz = (d(v[2]) + 2.0) as f32;
-                    let rgb = mul(self.fogged_at(c, wp), o.opacity * k);
+                    let rgb = mul(self.fogged_at(c, wp), o.opacity * k * near_k);
                     for &i in [0usize, 1, 2, 0, 2, 3].iter() {
                         let (p, m) = (pts[i], wts[i]);
                         sparks.extend_from_slice(&[p[0] as f32, p[1] as f32, dz, (rgb[0] * m) as f32, (rgb[1] * m) as f32, (rgb[2] * m) as f32]);
@@ -3618,16 +3694,15 @@ impl Scene {
             if !o.mesh.faces.is_empty() && cache.radius > 0.0 && unseen(cache.centre, cache.radius, o.wsurf) {
                 continue;
             }
-            // A hooked smooth mesh under plain light (ambient and directional only, no
+            // A hooked smooth mesh under plain light (ambient and directional only, or unlit; no
             // glint, mirror, fog or water): its corners are kept on the GPU in the
             // mesh's own frame and the GPU turns, lights and projects them (rg_gl,
             // mesh/mesh_gpu.vs), so a turning rock costs the CPU nothing a frame.
-            if self.mesh_gpu && o.smooth && !o.mesh.faces.is_empty() && !o.double && o.opacity >= 1.0 && !o.wsurf && !o.emissive
+            if self.mesh_gpu && o.smooth && !o.mesh.faces.is_empty() && !o.double && o.opacity >= 1.0 && !o.wsurf
                 && o.mesh.glow.is_empty() && o.shiny <= 0.0 && o.env <= 0.0 && self.fog.is_none() && self.water.is_none()
-                && !blurred && !o.shader.is_empty() && !self.shader_key(&o.shader).is_empty() && self.plain_light()
-                // (a picture needs each corner's place on it: the CPU's way, `mtris`)
-                && !Self::textured(o) {
+                && !blurred && self.hooked(o) && self.plain_light() {
                 let mkey = self.shader_key(&o.shader);
+                let pic = self.hook_picture(o);
                 let mut g = o.gpu.borrow_mut();
                 if g.id == 0 {
                     g.id = gpu_serial();
@@ -3635,7 +3710,7 @@ impl Scene {
                 // (what the kept corners come from: size, colour, the mesh)
                 let sum = o.mesh.verts.iter().fold(0.0, |a, v| a + v[0] + 2.0 * v[1] + 3.0 * v[2]);
                 let key = vec![o.scale[0], o.scale[1], o.scale[2], o.color[0], o.color[1], o.color[2], o.mesh.verts.len() as f64,
-                    o.mesh.faces.len() as f64, o.mesh.cols.len() as f64, o.mesh.horizon.len() as f64, sum];
+                    o.mesh.faces.len() as f64, o.mesh.cols.len() as f64, o.mesh.horizon.len() as f64, sum, o.mesh.uvs.len() as f64, o.uv_scale[0], o.uv_scale[1]];
                 if g.key != key {
                     let (verts, idx) = gpu_corners(o);
                     g.verts = std::rc::Rc::new(verts);
@@ -3667,7 +3742,11 @@ impl Scene {
                 let mut amb = [0.0; 3];
                 let mut strongest: Option<&Light> = None;
                 let mut nl = 0;
-                for l in self.lights.iter() {
+                // (an unlit object: its own colour, as under an ambient light of 1 alone)
+                if o.emissive {
+                    amb = [1.0; 3];
+                }
+                for l in self.lights.iter().filter(|_| !o.emissive) {
                     if l.kind == "ambient" {
                         amb = add(amb, mul(l.color, l.intensity));
                     } else if l.kind == "directional" {
@@ -3685,7 +3764,10 @@ impl Scene {
                     let d = norm(l.pos);
                     put(32, &[dot(d, col[0]), dot(d, col[1]), dot(d, col[2]), 1.0]);
                 }
-                self.mgpu.push((mkey.to_string(), o.uniforms.clone(), g.id, g.version, g.verts.clone(), g.idx.clone(), view));
+                if Self::textured(o) {
+                    view[60] = 1.0;
+                }
+                self.mgpu.push((mkey.to_string(), o.uniforms.clone(), g.id, g.version, g.verts.clone(), g.idx.clone(), view, pic.to_string()));
                 drawn += o.mesh.faces.len();
                 continue;
             }
@@ -3746,7 +3828,7 @@ impl Scene {
             // (a picture: the engine's own hook draws it when the game has none)
             let hook = self.hooked(o);
             let tex = Self::textured(o) && hook;
-            let mtex = if tex { o.texture.as_str() } else { "" };
+            let mtex = if hook { self.hook_picture(o) } else { "" };
             // a corner's place on the picture and what a unit of the object's colour
             // becomes on the screen there (lit, through the fog): the hook's `dk`
             let extra = |i: usize, nn: V3, p: V3, unlit: bool, sun_k: f64| -> [f32; 5] {
@@ -4519,6 +4601,69 @@ mod mesh_tests {
             "texture": "img/pic.png" {} }}"##, extra)));
         sc.gl = true;
         sc
+    }
+
+    #[test]
+    fn a_streak_close_to_the_eye_is_not_drawn() {
+        // 10 long: whole from 40 away, gone within 20
+        assert_eq!(streak_near([0.0, 0.0, 100.0], [10.0, 0.0, 0.0], 1.0), 1.0);
+        assert_eq!(streak_near([0.0, 0.0, 40.0], [10.0, 0.0, 0.0], 1.0), 1.0);
+        assert!((streak_near([0.0, 0.0, 30.0], [10.0, 0.0, 0.0], 1.0) - 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(streak_near([0.0, 0.0, 20.0], [10.0, 0.0, 0.0], 1.0), 0.0);
+        assert_eq!(streak_near([0.0, 0.0, 1.0], [10.0, 0.0, 0.0], 0.0), 1.0);
+    }
+
+    #[test]
+    fn a_kept_mesh_takes_its_picture_and_places_to_the_gpu() {
+        // smooth, solid, plain light: kept on the GPU, by the engine's own hook, with its places
+        let mut sc = textured_square(r#", "smooth": true, "textureRepeat": [2, 3]"#);
+        sc.mesh_ok = true;
+        sc.mesh_gpu = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert!(sc.mtris.is_empty() && sc.mgpu.len() == 1, "{} {}", sc.mtris.len(), sc.mgpu.len());
+        let g = &sc.mgpu[0];
+        assert_eq!((g.0.as_str(), g.7.as_str(), g.6[60]), ("", "/games/t/img/pic.png", 1.0));
+        let uv: Vec<(f32, f32)> = g.4.chunks_exact(GPU_STRIDE).map(|c| (c[13], c[14])).collect();
+        assert_eq!(uv, vec![(0.0, 3.0), (1.0, 3.0), (1.0, 0.0), (0.0, 0.0)]);
+        // a game's hook and a picture without places (a rock: the hook finds its own):
+        // the picture is bound, the hook's `tex` and `dk` stay off
+        let mut sc = Scene::new();
+        sc.dir = "/games/t".into();
+        sc.command("light", &rg_core::json::parse(r#"{ "id": "amb", "type": "ambient", "intensity": 1 }"#));
+        sc.command("add", &rg_core::json::parse(r##"{ "id": "r", "shape": "mesh", "smooth": true, "texture": "img/rock.png",
+            "verts": [-1,-1,0, 1,-1,0, 1,1,0, -1,1,0], "tris": [0,1,2, 0,2,3], "material": { "shader": "rock" } }"##));
+        sc.command("camera", &rg_core::json::parse(r#"{ "x": 0, "y": 0, "z": 10, "lookAt": [0, 0, 0] }"#));
+        sc.gl = true;
+        sc.mesh_ok = true;
+        sc.set_shader("rock", "rock#1");
+        for gpu in [true, false] {
+            sc.mesh_gpu = gpu;
+            sc.render(&mut DrawStream::new(), 400.0, 400.0);
+            if gpu {
+                assert_eq!((sc.mgpu[0].0.as_str(), sc.mgpu[0].7.as_str(), sc.mgpu[0].6[60]), ("rock#1", "/games/t/img/rock.png", 0.0));
+            } else {
+                assert_eq!(sc.mbatches[0].4, "/games/t/img/rock.png");
+                assert!(sc.mtris.chunks_exact(MSTRIDE).all(|c| c[22..27] == [0.0; 5]));
+            }
+        }
+        // an unlit mesh is kept too: its own colour, no light
+        let mut sc = textured_square(r#", "smooth": true, "emissive": true"#);
+        sc.command("light", &rg_core::json::parse(r#"{ "id": "sun", "type": "directional", "x": 0, "y": 0, "z": 1, "intensity": 2 }"#));
+        sc.mesh_ok = true;
+        sc.mesh_gpu = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert_eq!(sc.mgpu.len(), 1);
+        let v = &sc.mgpu[0].6;
+        assert_eq!((&v[29..32], &v[36..60]), (&[1.0f32; 3][..], &[0.0f32; 24][..]));
+        // without a hook of the game's a picture without places is not drawn
+        let mut sc = Scene::new();
+        sc.command("add", &rg_core::json::parse(r##"{ "id": "r", "shape": "mesh", "smooth": true, "texture": "img/rock.png",
+            "verts": [-1,-1,0, 1,-1,0, 1,1,0, -1,1,0], "tris": [0,1,2, 0,2,3] }"##));
+        sc.gl = true;
+        sc.mesh_ok = true;
+        sc.mesh_gpu = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert!(sc.mgpu.is_empty() && sc.mbatches.is_empty());
     }
 
     #[test]

@@ -37,7 +37,7 @@ What differs between hosts is passed as a define, not written twice:
   solid meshes are drawn on the GPU: their corners stay in a buffer and `gmesh.vs` places,
   lights and projects them as scene3d.rs does on the CPU, then `mesh.fs` (a hook, the same
   `Mesh` values) or `plain.fs` (rg_shader `gpu.rs`). `mesh_gpu.vs` is the older, narrower
-  way (a hooked smooth mesh under plain light), used when that is off (`?gpumesh=0`)
+  way (a hooked smooth mesh under plain light), used when that is off (`?gpumesh=0`); a kept mesh's picture and places go with it
 - `lib/view.glsl`, `lib/fogat.glsl`: the view of a GPU draw (one eye, or both by `gl_ViewID_OVR`
   under `RG_MV`), `rg_clip` and `fog_at`; used by `mesh/gmesh.vs` and `particles/particles.vs`
 - `lib/shadow.glsl`, `lib/shadowfs.glsl`, `mesh/shadow.vs`, `mesh/shadow.fs`: the sun's shadow map
@@ -169,7 +169,11 @@ look), `base` the object's own colour, `amb` the light that is not the sun
 object's picture (`texture`), `tex` the picture there (white without one), `dk`
 what a unit of `base` becomes in `col`; `textured(m)` is `col` with the picture
 on it (the engine's own hook returns it). A hook that lights `base` itself
-uses `m.base * m.tex.rgb`. With a normal map (`rg.three add { normalMap,
+uses `m.base * m.tex.rgb`. A mesh with a game's hook and a `texture` but no
+places of its own (a baked rock) has the picture bound all the same, as the
+sampler `rg_tex` (repeating, with mipmaps): the hook reads it by places it
+works out itself, a rock from three sides (`texture(rg_tex, q.yz)` ...); `m.tex`
+is then not to be used. With a normal map (`rg.three add { normalMap,
 normalScale }`, GPU meshes) `n` is the map's tilted normal, and `col` and
 `dk` have the sun and lamps on it (the strongest way the light comes from,
 per pixel; the glint and the mirrored surroundings stay the corners'). With

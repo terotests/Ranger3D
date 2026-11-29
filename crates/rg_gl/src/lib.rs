@@ -165,7 +165,8 @@ enum Step {
     Once { first: u32, count: u32, cover: u32, clip: Clip },
     Globes { from: usize, to: usize, clip: Clip },
     /// `phong`: the per-pixel lit meshes (`ptris`) first, in the same depth
-    Tris { first: i32, count: i32, phong: bool, clip: Clip },
+    /// (`through`: where its see-through corners start, which leave the depth as it is)
+    Tris { first: i32, count: i32, through: i32, phong: bool, clip: Clip },
 }
 
 struct Pic {
@@ -756,7 +757,14 @@ impl Renderer {
                 let (t0, t1) = (x.max(0.0) as usize / 6, (y.max(0.0) as usize / 6).min(tris.len() / 6));
                 let phong = w > 0.0 && self.phong != 0 && ptris.len() >= 18 * 3;
                 if t1 > t0 || phong || h > 0.0 {
-                    self.steps.push(Step::Tris { first: t0 as i32, count: t1.saturating_sub(t0) as i32, phong, clip });
+                    // the solid corners (depth under 1.5) come first
+                    let (mut lo, mut hi) = (t0, t1.max(t0));
+                    while lo < hi {
+                        let m = (lo + hi) / 2;
+                        if tris[m * 6 + 2] < 1.5 { lo = m + 1 } else { hi = m }
+                    }
+                    let through = lo;
+                    self.steps.push(Step::Tris { first: t0 as i32, count: t1.saturating_sub(t0) as i32, through: through as i32, phong, clip });
                 }
                 continue;
             }
@@ -1211,7 +1219,7 @@ impl Renderer {
                     gl::disable(gl::STENCIL_TEST);
                     self.calls += 2;
                 }
-                Step::Tris { first, count, phong, clip } => {
+                Step::Tris { first, count, through, phong, clip } => {
                     self.set_clip(clip);
                     if depth_used {
                         // a second scene in one frame: its own depth
@@ -1254,12 +1262,20 @@ impl Renderer {
                     let late = self.meshes.late_at();
                     let at = if self.blur.pending() { self.blur.at() as i32 } else if self.clouds.pending() { self.clouds.at() as i32 } else if let Some(l) = late { *first + l as i32 } else { end }.clamp(*first, end);
                     for (k, (from, to)) in [(*first, at), (at, end)].into_iter().enumerate() {
-                        if to > from {
-                            gl::use_program(self.tris_prog);
-                            gl::uniform4f(self.tris_xf, xf[0], xf[1], xf[2], xf[3]);
-                            gl::bind_vertex_array(self.tris_vao);
-                            gl::draw_arrays(gl::TRIANGLES, from, to - from);
-                            self.calls += 1;
+                        // the see-through ones are tested against the depth but leave it:
+                        // a puff's flat disc that wrote its depth cut the see-through
+                        // faces drawn after it along its edge (Chicxulub's veil in VR)
+                        let mid = (*through).clamp(from, to);
+                        for (a, b, solid) in [(from, mid, true), (mid, to, false)] {
+                            if b > a {
+                                gl::use_program(self.tris_prog);
+                                gl::uniform4f(self.tris_xf, xf[0], xf[1], xf[2], xf[3]);
+                                gl::bind_vertex_array(self.tris_vao);
+                                gl::depth_mask(solid);
+                                gl::draw_arrays(gl::TRIANGLES, a, b - a);
+                                gl::depth_mask(true);
+                                self.calls += 1;
+                            }
                         }
                         if k == 0 && late.is_some() {
                             self.calls += self.meshes.draw_late(xf);
