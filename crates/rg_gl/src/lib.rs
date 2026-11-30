@@ -63,6 +63,8 @@ fn pieces_of(text: &str) -> Vec<&str> {
 const ATLAS: i32 = 2048;
 /// pictures kept on the GPU, the least recently drawn dropped past this many bytes
 const IMAGE_BUDGET: usize = 128 * 1024 * 1024;
+/// frames a picture stays after it was last drawn, whatever the budget
+const KEEP_FRAMES: u64 = 180;
 
 /// A picture asked of the host.
 pub enum Img {
@@ -644,7 +646,6 @@ impl Renderer {
         if state == 0 { Some((tex, w, h)) } else { None }
     }
 
-    /// Drops the least recently drawn pictures past the budget (not this frame's).
     /// A picture changed in the VFS (dev reload): its texture uploaded again when next drawn.
     pub fn forget(&mut self, src: &str) {
         if let Some(p) = self.pics.remove(src) {
@@ -653,11 +654,15 @@ impl Renderer {
         }
     }
 
+    /// Drops the least recently drawn pictures past the budget, but never one
+    /// drawn in the last KEEP_FRAMES frames (~2–4 s): a picture left out for a
+    /// frame or two (a culled globe or mesh) and dropped was decoded again
+    /// every few seconds (a 2048×1024 JPEG, 19–38 ms on a Mali tablet).
     fn evict(&mut self) {
         if self.pic_bytes <= IMAGE_BUDGET {
             return;
         }
-        let mut old: Vec<(u64, String)> = self.pics.iter().filter(|(_, p)| p.used + 1 < self.frame).map(|(k, p)| (p.used, k.clone())).collect();
+        let mut old: Vec<(u64, String)> = self.pics.iter().filter(|(_, p)| p.used + KEEP_FRAMES < self.frame).map(|(k, p)| (p.used, k.clone())).collect();
         old.sort();
         for (_, k) in old {
             if self.pic_bytes <= IMAGE_BUDGET * 3 / 4 {
