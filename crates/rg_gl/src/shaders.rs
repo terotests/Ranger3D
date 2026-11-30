@@ -112,7 +112,7 @@ void main() {
   int view = int(gl_ViewID_OVR);
   float g = step(1.5, d);
   v = vec4(c, 1.0 - g);
-  vec4 xf = xfs[view];
+  vec4 xf = view == 0 ? xfs[0] : xfs[1];
   gl_Position = view == only ? vec4(p * xf.xy + xf.zw, (d - 2.0 * g) * 2.0 - 1.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
 }";
 
