@@ -43,6 +43,8 @@ What differs between hosts is passed as a define, not written twice:
   per pixel (flat `v_fog`, `v_fogc`, `v_fey`, `v_fq`), so a big face is not fogged along its diagonal
 - `lib/view.glsl`, `lib/fogat.glsl`: the view of a GPU draw (one eye, or both by `gl_ViewID_OVR`
   under `RG_MV`), `rg_clip` and `fog_at`; used by `mesh/gmesh.vs` and `particles/particles.vs`
+- `lib/bend.glsl`: `rg_bent`, an object's `bend` (a fish's body wave and tail sweep, per instance:
+  a school stays one draw); `mesh/gmesh.vs` and `mesh/shadow.vs`, scene3d.rs `bend_shift` on the CPU
 - `lib/shadow.glsl`, `lib/shadowfs.glsl`, `mesh/shadow.vs`, `mesh/shadow.fs`: the sun's shadow map
   (`rg.three("scene", { shadows })`): the GPU meshes' depth seen from the sun once a frame,
   then `gmesh.vs` and `plain.fs` / `mesh.fs` compiled with `RG_SHADOW` take the shadowing sun's

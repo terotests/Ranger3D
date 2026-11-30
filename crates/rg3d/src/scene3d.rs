@@ -126,10 +126,20 @@
 //!                                                        // (`gdraws`), elsewhere the mesh is drawn
 //!                                                        // smooth; "" takes it off (also "set")
 //!                      normalScale: 1,                   // how much the map tilts the normal (0..)
+//!                      bend: [amp, phase, waves, turn],  // the mesh bent sideways (its own z) along its
+//!                                                        // own x, the front at +x: a fish's swimming.
+//!                                                        // amp: the tail's swing, in lengths (0.1);
+//!                                                        // phase: radians, grown by the game (the wave
+//!                                                        // runs from the front back); waves: how many
+//!                                                        // of them the body holds (1; an eel 1.5);
+//!                                                        // turn: a steady bow, the tail's end this many
+//!                                                        // lengths to +z. Done in the vertex shader on
+//!                                                        // GPU meshes (objects alike stay one draw),
+//!                                                        // on the CPU elsewhere; [] or 0s: stiff
 //!                      group })                          // objects of one group (a house) are sorted
 //!                                                        // as one thing by the group's middle, and by
 //!                                                        // layer only among themselves
-//! rg.three("set",    { id, x, y, z, rx, ry, rz, wy, sx, sy, sz, color, visible, shiny, opacity, blur, tint, uvOffset,
+//! rg.three("set",    { id, x, y, z, rx, ry, rz, wy, sx, sy, sz, color, visible, shiny, opacity, blur, tint, uvOffset, bend,
 //!                      heights,                          // a heightfield's new heights
 //!                      puffs })                          // a "puffs" object's puffs (one call for all)
 //! rg.three("remove", { id })
@@ -897,6 +907,8 @@ struct Obj {
     uv_scale: [f64; 2],
     /// `uvOffset: [u, v]` (0, 0): added to the places after the repeat
     uv_off: [f64; 2],
+    /// `bend`: amp, phase, waves, turn (see the module's doc; 0s: stiff)
+    bend: [f64; 4],
     /// `uvMode: "world"`: the picture by the pixel's place in the world (on
     /// the side the face looks most to: walls and roofs tile without
     /// places of their own), not by the corners' places; GL hosts' GPU meshes
@@ -940,7 +952,7 @@ struct Obj {
     /// between), the latest first
     gmeshes: std::cell::RefCell<Vec<(Vec<f64>, Rc<GMesh>)>>,
     /// the ball round the mesh in its own units (gen, middle, reach)
-    gball: std::cell::Cell<(u64, V3, f64)>,
+    gball: std::cell::Cell<(u64, V3, f64, [f64; 2])>,
     /// a hooked smooth mesh's corners for the GPU (`Scene::mgpu`), kept while
     /// nothing they come from changes
     gpu: std::cell::RefCell<GpuCorners>,
@@ -1029,10 +1041,23 @@ fn gpu_corners(o: &Obj) -> (Vec<f32>, Vec<u32>) {
     (out, idx)
 }
 
+/// `bend` at `s` (0 the front, 1 the tail's end): the shift sideways, in
+/// lengths, and how it grows with s. The swing is least a quarter of the way
+/// back and greatest at the tail, as in a swimming fish (the head yaws a
+/// little the other way); shaders/lib/bend.glsl is the same.
+pub fn bend_shift(b: [f64; 4], s: f64) -> (f64, f64) {
+    let s = s.clamp(0.0, 1.0);
+    let a = b[0] * (0.2 - 0.8 * s + 1.6 * s * s);
+    let da = b[0] * (-0.8 + 3.2 * s);
+    let k = std::f64::consts::TAU * b[2];
+    let w = b[1] - k * s;
+    (a * w.sin() + b[3] * s * s, da * w.sin() - a * k * w.cos() + 2.0 * b[3] * s)
+}
+
 /// An object's world corners and the ball round them (`Obj::cache`).
 struct WorldCache {
     /// gen, visible, emissive, pos, rot, scale, wy, color
-    key: [f64; 16],
+    key: [f64; 20],
     world: Vec<V3>,
     /// the ball round the corners: its middle and reach
     centre: V3,
@@ -1050,10 +1075,24 @@ impl Obj {
         let (c, unlit) = self.mesh.face_paint(fi, self.color, self.emissive);
         ([c[0] * self.tint[0], c[1] * self.tint[1], c[2] * self.tint[2]], unlit)
     }
-    fn cache_key(&self) -> [f64; 16] {
+    /// The mesh's corners bent by `bend` (as shaders/lib/bend.glsl does on
+    /// the GPU), in its own units; None when it is stiff.
+    fn bent(&self) -> Option<Vec<V3>> {
+        if self.bend[0] == 0.0 && self.bend[3] == 0.0 {
+            return None;
+        }
+        let (lo, hi) = self.mesh.verts.iter().fold((f64::MAX, f64::MIN), |a, v| (a.0.min(v[0]), a.1.max(v[0])));
+        if hi - lo < 1e-9 {
+            return None;
+        }
+        let len = hi - lo;
+        Some(self.mesh.verts.iter().map(|v| [v[0], v[1], v[2] + bend_shift(self.bend, (hi - v[0]) / len).0 * len]).collect())
+    }
+    fn cache_key(&self) -> [f64; 20] {
         [self.gen as f64, if self.visible { 1.0 } else { 0.0 }, if self.emissive { 1.0 } else { 0.0 },
          self.pos[0], self.pos[1], self.pos[2], self.rot[0], self.rot[1], self.rot[2],
-         self.scale[0], self.scale[1], self.scale[2], self.wy, self.color[0], self.color[1], self.color[2]]
+         self.scale[0], self.scale[1], self.scale[2], self.wy, self.color[0], self.color[1], self.color[2],
+         self.bend[0], self.bend[1], self.bend[2], self.bend[3]]
     }
 
     /// `cache` brought up to date (only when something about it changed)
@@ -1069,7 +1108,8 @@ impl Obj {
         let (sy, cy) = self.rot[1].sin_cos();
         let (sz, cz) = self.rot[2].sin_cos();
         let (sw, cw) = self.wy.sin_cos();
-        let world: Vec<V3> = self.mesh.verts.iter().map(|v| {
+        let bent = self.bent();
+        let world: Vec<V3> = bent.as_ref().unwrap_or(&self.mesh.verts).iter().map(|v| {
             let p = [v[0] * self.scale[0], v[1] * self.scale[1], v[2] * self.scale[2]];
             let p = [p[0] * cz - p[1] * sz, p[0] * sz + p[1] * cz, p[2]];
             let p = [p[0] * cy + p[2] * sy, p[1], -p[0] * sy + p[2] * cy];
@@ -1115,6 +1155,14 @@ fn read_texture(a: &Json, dir: &str, o: &mut Obj) {
     }
     if let Json::Str(m) = a.get("uvMode") {
         o.uv_world = m == "world";
+    }
+    if let Json::Arr(b) = a.get("bend") {
+        o.bend = [0.0, 0.0, 1.0, 0.0];
+        for (k, v) in b.iter().take(4).enumerate() {
+            o.bend[k] = v.as_num(o.bend[k]);
+        }
+        o.bend[0] = o.bend[0].clamp(-0.5, 0.5);
+        o.bend[3] = o.bend[3].clamp(-0.5, 0.5);
     }
     let t = a.get("tint");
     let ts = t.items();
@@ -2262,6 +2310,7 @@ impl Scene {
                     texture: String::new(),
                     uv_scale: [1.0, 1.0],
                     uv_off: [0.0, 0.0],
+                    bend: [0.0; 4],
                     uv_world: false,
                     tint: [1.0, 1.0, 1.0],
                     normal_map: String::new(),
@@ -2277,7 +2326,7 @@ impl Scene {
                     corners: Default::default(),
                     gpu: Default::default(),
                     gmeshes: Default::default(),
-                    gball: std::cell::Cell::new((0, [0.0; 3], 0.0)),
+                    gball: std::cell::Cell::new((0, [0.0; 3], 0.0, [0.0; 2])),
                 };
                 let mut o = o;
                 if shape == "particles" {
@@ -2882,7 +2931,8 @@ impl Scene {
             let (sw, cw) = o.wy.sin_cos();
             let gdepth = groups.iter().find(|g| g.0 == o.group).map(|g| g.1 / g.2);
             // three.js's XYZ order: v' = Rx * Ry * Rz * (scale * v), then the world turn wy
-            let world: Vec<V3> = o.mesh.verts.iter().map(|v| {
+            let bent = o.bent();
+            let world: Vec<V3> = bent.as_ref().unwrap_or(&o.mesh.verts).iter().map(|v| {
                 let p = [v[0] * o.scale[0], v[1] * o.scale[1], v[2] * o.scale[2]];
                 let p = [p[0] * cz - p[1] * sz, p[0] * sz + p[1] * cz, p[2]];
                 let p = [p[0] * cy + p[2] * sy, p[1], -p[0] * sy + p[2] * cy];
@@ -3371,8 +3421,20 @@ impl Scene {
         }
         let c = if o.mesh.verts.is_empty() { [0.0; 3] } else { mul(add(lo, hi), 0.5) };
         let r = o.mesh.verts.iter().map(|p| { let d = sub(*p, c); dot(d, d) }).fold(0.0, f64::max).sqrt();
-        o.gball.set((o.gen, c, r));
+        // (along x: the front and one over the length, for `bend`)
+        let span = if o.mesh.verts.is_empty() || hi[0] - lo[0] < 1e-9 { [0.0; 2] } else { [hi[0], 1.0 / (hi[0] - lo[0])] };
+        o.gball.set((o.gen, c, r, span));
         (c, r)
+    }
+
+    /// The mesh along its own x for `bend`: its front (the largest x) and one
+    /// over its length; 0s when the object is not bent.
+    fn obj_span(o: &Obj) -> [f64; 2] {
+        if o.bend[0] == 0.0 && o.bend[3] == 0.0 {
+            return [0.0; 2];
+        }
+        Self::obj_ball(o);
+        o.gball.get().3
     }
 
     /// The object's corners as the GPU takes them (gpu.rs `GSTRIDE`), three a
@@ -3833,6 +3895,8 @@ impl Scene {
                         normal_k: 1.0,
                         tint: [1.0; 3],
                         uvo: [0.0; 3],
+                        bend: [0.0; 4],
+                        span: [0.0; 2],
                         parts: Some(Rc::new(u)),
                     });
                 }
@@ -3871,6 +3935,8 @@ impl Scene {
                     normal_k: o.normal_k as f32,
                     tint: [o.tint[0] as f32, o.tint[1] as f32, o.tint[2] as f32],
                     uvo: [o.uv_off[0] as f32, o.uv_off[1] as f32, if o.uv_world { 1.0 } else { 0.0 }],
+                    bend: { let s = Self::obj_span(o); if s[1] > 0.0 { [o.bend[0] as f32, o.bend[1].rem_euclid(std::f64::consts::TAU) as f32, o.bend[2] as f32, o.bend[3] as f32] } else { [0.0; 4] } },
+                    span: { let s = Self::obj_span(o); [s[0] as f32, s[1] as f32] },
                     parts: None,
                 });
                 drawn += o.mesh.faces.len();
@@ -4787,6 +4853,42 @@ mod mesh_tests {
         sc.eye_no = 0;
         sc.render(&mut DrawStream::new(), 400.0, 400.0);
         assert_eq!(sc.genv[24], 0.0);
+    }
+
+    #[test]
+    fn a_bent_mesh_is_bent_on_the_gpu_per_object_and_on_the_cpu_in_its_corners() {
+        // a strip along x, two units long, the front at x = 1
+        let strip = r##""shape": "mesh", "verts": [1,0,0, 0,0,0, -1,0,0, 1,1,0, 0,1,0, -1,1,0], "tris": [0,1,4, 0,4,3, 1,2,5, 1,5,4], "color": "#ffffff""##;
+        let mut sc = Scene::new();
+        sc.gl = true;
+        sc.mesh_ok = true;
+        sc.gpu_ok = true;
+        sc.command("add", &rg_core::json::parse(&format!(r##"{{ "id": "a", {}, "bend": [0.1, 7.0, 1, 0.2] }}"##, strip)));
+        sc.command("add", &rg_core::json::parse(&format!(r##"{{ "id": "b", {}, "z": 3 }}"##, strip)));
+        sc.command("set", &rg_core::json::parse(r##"{ "id": "b", "bend": [0.05, 1.0] }"##));
+        sc.command("add", &rg_core::json::parse(&format!(r##"{{ "id": "c", {}, "z": -3 }}"##, strip)));
+        sc.command("camera", &rg_core::json::parse(r#"{ "x": 0, "y": 0.5, "z": -12, "lookAt": [0, 0.5, 0] }"#));
+        sc.render(&mut DrawStream::new(), 400.0, 300.0);
+        assert_eq!(sc.gdraws.len(), 3);
+        let of = |z: f32| sc.gdraws.iter().find(|d| (d.m[11] - z - 12.0).abs() < 1e-3).unwrap();
+        let (a, b, c) = (of(0.0), of(3.0), of(-3.0));
+        assert!(Rc::ptr_eq(&a.mesh, &b.mesh) && Rc::ptr_eq(&a.mesh, &c.mesh), "one mesh for all three");
+        assert_eq!(a.span, [1.0, 0.5]);
+        assert_eq!((a.bend[0], a.bend[2], a.bend[3]), (0.1, 1.0, 0.2));
+        assert!((a.bend[1] - (7.0 - std::f32::consts::TAU)).abs() < 1e-5, "the phase kept small");
+        assert_eq!(b.bend, [0.05, 1.0, 1.0, 0.0]);
+        assert_eq!((c.bend, c.span), ([0.0; 4], [0.0; 2]), "a stiff one");
+        // on the CPU the corners themselves are bent: the tail's end by the bow and the swing there
+        let mut cpu = Scene::new();
+        cpu.gl = true;
+        cpu.command("add", &rg_core::json::parse(&format!(r##"{{ "id": "a", {}, "bend": [0.1, 7.0, 1, 0.2] }}"##, strip)));
+        cpu.command("camera", &rg_core::json::parse(r#"{ "x": 0, "y": 0.5, "z": -12, "lookAt": [0, 0.5, 0] }"#));
+        cpu.render(&mut DrawStream::new(), 400.0, 300.0);
+        let w = &cpu.objs[0].cache.as_ref().unwrap().world;
+        let (tail, _) = bend_shift([0.1, 7.0, 1.0, 0.2], 1.0);
+        let (front, _) = bend_shift([0.1, 7.0, 1.0, 0.2], 0.0);
+        assert!((w[2][2] - tail * 2.0).abs() < 1e-9 && (w[0][2] - front * 2.0).abs() < 1e-9, "{:?}", w);
+        assert!((w[2][2] - w[0][2]).abs() > 0.2);
     }
 
     #[test]

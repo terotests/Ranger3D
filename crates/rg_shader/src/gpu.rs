@@ -67,6 +67,12 @@ pub struct GDraw {
     /// u, v; `uvo[2]` 1: the picture by the world's places (`uvMode: "world"`)
     pub tint: [f32; 3],
     pub uvo: [f32; 3],
+    /// per instance, `bend` (shaders/lib/bend.glsl): the tail's swing in
+    /// lengths, the phase, the waves the body holds, a steady bow; 0s: stiff
+    pub bend: [f32; 4],
+    /// the mesh along its own x for `bend`: its front and one over its length
+    /// (the same for every object of the mesh; 0s when not bent)
+    pub span: [f32; 2],
     /// GPU particles (scene3d.rs "particles"): `mesh` is then their random
     /// numbers (`PSTRIDE` each), `m`'s place the object's, and these the
     /// numbers of shaders/particles/particles.vs's `rg_pu`

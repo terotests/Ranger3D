@@ -51,15 +51,22 @@ flat out float v_uvw;
 out vec3 v_sc; out vec3 v_shc; out vec3 v_shd;
 #endif
 #include "lib/water.glsl"
+// `bend`: per instance, and the mesh along its own x (lib/bend.glsl)
+layout(location = 15) in vec4 rg_bend;
+uniform vec2 rg_span;
+#include "lib/bend.glsl"
 
 vec3 place(vec3 p) { return rg_m0 * p.x + rg_m1 * p.y + rg_m2 * p.z + (rg_mt - RG_OFF); }
 
 #include "lib/fogat.glsl"
 
 void main() {
-  vec3 q = place(a_p);
-  vec3 lq = place(a_lp);
-  vec3 n = normalize(rg_n0 * a_n.x + rg_n1 * a_n.y + rg_n2 * a_n.z);
+  float slope, ls;
+  vec3 q = place(rg_bent(a_p, rg_bend, rg_span, slope));
+  vec3 lq = place(rg_bent(a_lp, rg_bend, rg_span, ls));
+  // (a bent mesh's normal leans with it)
+  vec3 bn = vec3(a_n.x - slope * a_n.z, a_n.y, a_n.z);
+  vec3 n = normalize(rg_n0 * bn.x + rg_n1 * bn.y + rg_n2 * bn.z);
   vec3 P = lq + rg_eye;
   vec3 base = a_col * rg_tint;
   float lit = a_su.x;
