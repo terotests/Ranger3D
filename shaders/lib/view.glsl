@@ -14,18 +14,21 @@ uniform vec4 rg_ls[80];
 uniform int rg_nls[2];
 uniform vec3 rg_eyes[2], rg_offs[2];
 #define RG_V int(gl_ViewID_OVR)
-#define xf xfs[RG_V]
-#define rg_vr rg_vrs[RG_V]
-#define rg_vu rg_vus[RG_V]
-#define rg_vf rg_vfs[RG_V]
-#define rg_proj rg_projs[RG_V]
-#define rg_depth rg_depths[RG_V]
-#define rg_fog rg_fogs[RG_V]
-#define rg_fogc rg_fogcs[RG_V]
-#define rg_nl rg_nls[RG_V]
-#define rg_eye rg_eyes[RG_V]
-#define RG_L(i) rg_ls[RG_V * 40 + (i)]
-#define RG_OFF rg_offs[RG_V]
+// each by a constant index (a choice by the view, not a[RG_V]): on the Quest
+// (Adreno) an array indexed by gl_ViewID_OVR is suspected of a wrong second view
+#define RG_PICK(a) (RG_V == 0 ? a[0] : a[1])
+#define xf RG_PICK(xfs)
+#define rg_vr RG_PICK(rg_vrs)
+#define rg_vu RG_PICK(rg_vus)
+#define rg_vf RG_PICK(rg_vfs)
+#define rg_proj RG_PICK(rg_projs)
+#define rg_depth RG_PICK(rg_depths)
+#define rg_fog RG_PICK(rg_fogs)
+#define rg_fogc RG_PICK(rg_fogcs)
+#define rg_nl RG_PICK(rg_nls)
+#define rg_eye RG_PICK(rg_eyes)
+#define RG_L(i) (RG_V == 0 ? rg_ls[(i)] : rg_ls[40 + (i)])
+#define RG_OFF RG_PICK(rg_offs)
 // the eye for mesh.fs (its rg_eye)
 flat out vec3 v_eye;
 #else
