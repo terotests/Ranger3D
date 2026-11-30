@@ -162,7 +162,11 @@ void main() {
   }
   if (te < tx) {
     int n = int(u_par2.z);
-    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * u_par3.z;
+    // (the dither only for an eye inside the layer, where the steps would show as rings:
+    // elsewhere every ray starts at the layer's own face, so what it finds depends on
+    // the ray alone. A pattern fixed to the screen's pixels made the clouds' thin
+    // edges come and go as the head moved, and differently in each eye.)
+    float jit = te <= 0.0 ? fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * u_par3.z : 0.0;
     // long steps through clear air (longer far away), short ones inside a cloud: a
     // long step that lands in a cloud is taken again in short ones
     // Long steps through air where no cloud can be, short ones where one can. A long
@@ -245,7 +249,11 @@ void main() {
   }
   if (ice > 0.0) { cf += tf * ice * icecol; zsum += tf * ice * tice; wsum += tf * ice; tf *= 1.0 - ice; }
   // the clouds' shadows on the ground
+  // (a picture of their own, in the depth picture's fourth byte: lay.fs lays it on the
+  // ground at the ground's depth worked out for every pixel of the frame. As a part of
+  // the far picture, at this small picture's depth, it fought the ground's own depth.)
   float zfar = wsum > 0.004 ? zsum / wsum : BIG;
+  float shadow = 0.0;
   if (tg < range && u_par2.y > 0.0 && u_sun.y > 0.08 && tf > 0.05) {
     vec3 pg = d * tg;
     float lod = clamp(log2(tg / 2500.0), 0.0, 5.0) + 1.0;
@@ -254,16 +262,17 @@ void main() {
       float hh = mix(base, top, 0.2 + 0.25 * float(i));
       tau += soft(pg + u_sun * (hh / u_sun.y), lod);
     }
-    float sh = (1.0 - exp(-tau * (top - base) / u_sun.y * dens * 0.2)) * u_par2.y * (1.0 - smoothstep(0.4, 1.0, tg / min(range * 0.6, 9000.0 + 5.0 * c)));
-    // (a little nearer than the ground itself, so that the ground's own depth does not hide it)
-    if (wsum <= 0.004) zfar = tg * 0.97;
-    tf *= 1.0 - sh;
+    // (not where the ground is seen nearly edge on: its place is not known well there)
+    float graze = smoothstep(0.012, 0.035, -(b + 2.0 * a * tg));
+    shadow = (1.0 - exp(-tau * (top - base) / u_sun.y * dens * 0.2)) * u_par2.y * (1.0 - smoothstep(0.4, 1.0, tg / min(range * 0.6, 9000.0 + 5.0 * c))) * graze * u_par.w;
   }
   o_near = vec4(cn, 1.0 - tn) * u_par.w;
   o_far = vec4(cf, 1.0 - tf) * u_par.w;
   // the far part's depth as the scene's meshes have it (scene3d.rs: 1/z between the near and the far)
   float z = zfar / rl;
   float dp = clamp((1.0 / u_par3.x - 1.0 / max(z, u_par3.x)) / (1.0 / u_par3.x - 1.0 / u_par3.y), 0.0, 1.0);
-  float d16 = floor(dp * 65535.0 + 0.5);
-  o_depth = vec4(floor(d16 / 256.0) / 255.0, mod(d16, 256.0) / 255.0, 0.0, 1.0);
+  // (three bytes: two left the far clouds' depth too coarse against a far building)
+  float hi = floor(dp * 65535.0);
+  float lo = floor((dp * 65535.0 - hi) * 255.0 + 0.5);
+  o_depth = vec4(floor(hi / 256.0) / 255.0, mod(hi, 256.0) / 255.0, lo / 255.0, shadow);
 }

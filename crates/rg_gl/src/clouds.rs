@@ -6,10 +6,13 @@
 //! of the frame's pixels a side, `res`) through the layer and lights what it
 //! meets; `lay` then spreads the picture over the frame after the scene's
 //! solid triangles and before its see-through ones. Three pictures come out
-//! of one pass: the clouds beyond `split` with the shadows they throw on the
-//! ground, how far they are (so the depth test puts a mesh in front of a
-//! cloud or behind it), and the mist nearer than `split`, which goes over
-//! everything (the rocket in a cloud fades into it).
+//! of one pass: the clouds beyond `split`, how far they are (three bytes, so
+//! the depth test puts a mesh in front of a cloud or behind it) with the
+//! shadows they throw on the ground in the fourth byte, and the mist nearer
+//! than `split`, which goes over everything (the rocket in a cloud fades into
+//! it). The shadows are laid at the ground's depth worked out for every pixel
+//! of the frame (lay.fs): at the small picture's own depth they fought the
+//! ground's depth and flickered.
 //!
 //! As the blur's pictures, the clouds' are painted before the frame's own
 //! framebuffer is taken into use (`prepare`). The two noise pictures
@@ -26,6 +29,9 @@ const UNIFORMS: [(&str, usize, usize); 18] = [
     ("u_par", 42, 4), ("u_spot[0]", 53, 4), ("u_spot[1]", 57, 4), ("u_spot[2]", 61, 4), ("u_spot[3]", 65, 4),
 ];
 
+/// How many of `UNIFORMS` lay.fs has too: the camera, for the ground's depth under a shadow.
+const LAY_UNIFORMS: usize = 7;
+
 #[derive(Default)]
 pub struct Clouds {
     desc: Vec<f32>,
@@ -35,6 +41,9 @@ pub struct Clouds {
     par3: i32,
     lay: u32,
     lay_mode: i32,
+    /// lay.fs's camera (the first seven of `UNIFORMS`) and the depth's near and far
+    lay_locs: Vec<i32>,
+    lay_par3: i32,
     noise: u32,
     map: u32,
     fbo: u32,
@@ -131,6 +140,8 @@ impl Clouds {
         gl::uniform1i(gl::uniform_location(lay, "u_far"), 1);
         gl::uniform1i(gl::uniform_location(lay, "u_depth"), 2);
         self.lay_mode = gl::uniform_location(lay, "u_mode");
+        self.lay_locs = UNIFORMS[..LAY_UNIFORMS].iter().map(|(name, _, _)| gl::uniform_location(lay, name)).collect();
+        self.lay_par3 = gl::uniform_location(lay, "u_par3");
         // the noise: where the clouds stand (2D) and their billows (3D), both repeating
         gl::pixel_store(gl::UNPACK_ALIGNMENT, 1);
         gl::active_texture(gl::TEXTURE0);
@@ -286,6 +297,17 @@ impl Clouds {
             gl::active_texture(gl::TEXTURE0 + i);
             gl::bind_texture(gl::TEXTURE_2D, self.tex[i as usize]);
         }
+        // the shadows on the ground first (the clouds go over them)
+        let d = &self.desc;
+        let shadows = d.len() >= DESC && d[47] > 0.0;
+        if shadows {
+            for ((_, at, n), l) in UNIFORMS[..LAY_UNIFORMS].iter().zip(self.lay_locs.iter()) {
+                gl::uniformn(*l, &d[*at..*at + *n]);
+            }
+            gl::uniformn(self.lay_par3, &[d[49], d[50], 0.0, 0.0]);
+            gl::uniform1f(self.lay_mode, 2.0);
+            self.quad(clip);
+        }
         gl::uniform1f(self.lay_mode, 0.0);
         self.quad(clip);
         if near {
@@ -298,7 +320,7 @@ impl Clouds {
         }
         // (used once: the next frame sets its own)
         self.desc.clear();
-        if near { 2 } else { 1 }
+        1 + near as u32 + shadows as u32
     }
 }
 
