@@ -947,6 +947,33 @@ struct Obj {
 }
 
 /// See `Scene::mgpu`.
+/// How a mesh was drawn in the last frame when it was not one of `gdraws`
+/// (`Scene::diag`): which path and why not the GPU's. Hooked meshes on the CPU
+/// ("cpu-hook") and `mgpu` ("gpu-hook") end the headset's one-pass multiview
+/// (both eyes are then painted one by one); "blur" does too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathNote {
+    /// the object's id (rg.three add's id)
+    pub id: String,
+    /// "gpu-hook" (mgpu), "cpu-hook" (mtris), "blur" (btris), "see-through" or "cpu" (tris);
+    /// "gpu" only for a mesh on the GPU whose look is not all drawn (`lost`)
+    pub path: &'static str,
+    /// why it is not drawn on the GPU (`gdraws`)
+    pub why: &'static str,
+    /// a hooked mesh on the CPU: why not on `mgpu` ("" otherwise)
+    pub why_hook: &'static str,
+    /// what this path leaves out of the object's look ("" nothing): an
+    /// out-of-focus object is drawn without its picture, normal map and hook
+    pub lost: &'static str,
+}
+
+impl PathNote {
+    /// Whether this path ends the headset's one-pass multiview.
+    pub fn ends_multiview(&self) -> bool {
+        matches!(self.path, "gpu-hook" | "cpu-hook" | "blur")
+    }
+}
+
 pub type GpuMesh = (String, String, u64, u64, std::rc::Rc<Vec<f32>>, std::rc::Rc<Vec<u32>>, [f32; GPU_VIEW], String);
 
 /// Floats a corner of `Scene::mgpu`, in the mesh's own frame (sized, not
@@ -1885,6 +1912,11 @@ pub struct Scene {
     pub mgpu: Vec<GpuMesh>,
     /// the host draws out-of-focus objects (`btris`; set by the engine every frame)
     pub blur_ok: bool,
+    /// Dev tools (rg shot, rg run, the Quest's log): `render_gl` notes in `paths`
+    /// how each mesh was drawn and why not on a faster path. Off: nothing is noted.
+    pub diag: bool,
+    /// The last frame's meshes that left the GPU path (`gdraws`), with `diag`.
+    pub paths: Vec<PathNote>,
     /// The objects that are out of focus (`blur` above 0, solid), as `tris`, level by
     /// level: objects about as soft as each other share a level. The host (rg_gl
     /// blur.rs) paints each level into a small picture of its own, blurs it and lays
@@ -2073,6 +2105,8 @@ impl Scene {
             mtris: Vec::new(),
             mbatches: Vec::new(),
             blur_ok: false,
+            diag: false,
+            paths: Vec::new(),
             mesh_gpu: false,
             mgpu: Vec::new(),
             btris: Vec::new(),
@@ -3356,6 +3390,67 @@ impl Scene {
             && !(phong && o.smooth && o.mesh.horizon.len() != o.mesh.verts.len())
     }
 
+    /// Why `on_gpu` is false (the first rule broken), for `paths`.
+    fn why_not_gpu(&self, o: &Obj, phong: bool, gpu_lights: bool) -> &'static str {
+        if !self.gpu_ok {
+            "the host draws no GPU meshes"
+        } else if self.lights.len() > GLIGHTS {
+            "more lights than the GPU path takes"
+        } else if o.opacity < 1.0 {
+            "see-through (opacity below 1)"
+        } else if o.label.is_some() {
+            "a label"
+        } else if !o.puffs.is_empty() || o.burst.is_some() || o.splats.is_some() {
+            "puffs, a burst or splats"
+        } else if self.blur_ok && o.blur > 0.0 {
+            "out of focus (blur)"
+        } else if phong && o.smooth && o.mesh.horizon.len() != o.mesh.verts.len() {
+            "smooth, lit per pixel on a flat screen"
+        } else if !gpu_lights {
+            "lights"
+        } else {
+            "?"
+        }
+    }
+
+    /// What of the object's look is not drawn ("" all of it), for `paths`.
+    fn lost_look(o: &Obj, blurred: bool) -> &'static str {
+        if !o.texture.is_empty() && !o.uv_world && o.mesh.uvs.len() != o.mesh.verts.len() {
+            "its picture: the mesh has no uvs (give uvs, or uvWorld)"
+        } else if blurred && (Self::textured(o) || Self::bumped(o) || !o.shader.is_empty()) {
+            "its picture, normal map and hook (drawn plain)"
+        } else {
+            ""
+        }
+    }
+
+    /// Why a hooked mesh is not kept on the GPU (`mgpu`; the rules of `render_gl`).
+    fn why_not_mesh_gpu(&self, o: &Obj, blurred: bool) -> &'static str {
+        if !self.mesh_gpu {
+            "the host keeps no hooked meshes on the GPU"
+        } else if !o.smooth {
+            "not smooth"
+        } else if o.double {
+            "double-sided"
+        } else if o.opacity < 1.0 || o.wsurf {
+            "see-through or the water's surface"
+        } else if !o.mesh.glow.is_empty() {
+            "glowing faces"
+        } else if o.shiny > 0.0 || o.env > 0.0 {
+            "shiny or env"
+        } else if self.fog.is_some() || self.water.is_some() {
+            "fog or water in the scene"
+        } else if blurred {
+            "out of focus (blur)"
+        } else if o.uv_world {
+            "pictures by the world's places (uvWorld)"
+        } else if !self.plain_light() {
+            "lights other than ambient + up to 4 directional"
+        } else {
+            "?"
+        }
+    }
+
     /// The ball round the object's mesh in its own units (kept while the mesh is).
     fn obj_ball(o: &Obj) -> (V3, f64) {
         let b = o.gball.get();
@@ -3788,6 +3883,7 @@ impl Scene {
         // burst sparks: added triangles, a colour a corner (no order needed)
         let mut sparks: Vec<f32> = Vec::new();
         let mut gdraws: Vec<GDraw> = Vec::new();
+        let mut notes: Vec<PathNote> = Vec::new();
         // a ball wholly outside the view (behind the eye or past an edge of the
         // picture), or under water so far off that the water has taken all of its
         // light (under a thousandth left in every colour, the water's own glow in its place)
@@ -3853,6 +3949,12 @@ impl Scene {
                         n[k * 3 + j] = nrm[k][j] as f32;
                     }
                     m[9 + k] = t[k] as f32;
+                }
+                if self.diag {
+                    let lost = Self::lost_look(o, false);
+                    if !lost.is_empty() {
+                        notes.push(PathNote { id: o.id.clone(), path: "gpu", why: "", why_hook: "", lost });
+                    }
                 }
                 gdraws.push(GDraw {
                     obj: o.uid,
@@ -3977,9 +4079,21 @@ impl Scene {
             // glint, mirror, fog or water): its corners are kept on the GPU in the
             // mesh's own frame and the GPU turns, lights and projects them (rg_gl,
             // mesh/mesh_gpu.vs), so a turning rock costs the CPU nothing a frame.
-            if self.mesh_gpu && o.smooth && !o.mesh.faces.is_empty() && !o.double && o.opacity >= 1.0 && !o.wsurf
+            let on_mgpu = self.mesh_gpu && o.smooth && !o.mesh.faces.is_empty() && !o.double && o.opacity >= 1.0 && !o.wsurf
                 && o.mesh.glow.is_empty() && o.shiny <= 0.0 && o.env <= 0.0 && self.fog.is_none() && self.water.is_none()
-                && !blurred && !o.uv_world && self.hooked(o) && self.plain_light() {
+                && !blurred && !o.uv_world && self.hooked(o) && self.plain_light();
+            if self.diag && !o.mesh.faces.is_empty() {
+                let hook = self.hooked(o);
+                let path = if on_mgpu { "gpu-hook" } else if blurred { "blur" } else if hook { "cpu-hook" } else if o.opacity < 1.0 { "see-through" } else { "cpu" };
+                notes.push(PathNote {
+                    id: o.id.clone(),
+                    path,
+                    why: self.why_not_gpu(o, scene_phong, gpu_lights),
+                    why_hook: if hook && !on_mgpu && !blurred { self.why_not_mesh_gpu(o, blurred) } else { "" },
+                    lost: Self::lost_look(o, blurred),
+                });
+            }
+            if on_mgpu {
                 let mkey = self.shader_key(&o.shader);
                 let pic = self.hook_picture(o);
                 let mut g = o.gpu.borrow_mut();
@@ -4396,6 +4510,9 @@ impl Scene {
             if blurred && tris.len() > soft_from {
                 soft.push((sigma, tris.drain(soft_from..).collect()));
             }
+        }
+        if self.diag {
+            self.paths = notes;
         }
         glow.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let t0 = tris.len();
@@ -4922,6 +5039,50 @@ mod mesh_tests {
         assert!((streak_near([0.0, 0.0, 30.0], [10.0, 0.0, 0.0], 1.0) - 2.0 / 3.0).abs() < 1e-9);
         assert_eq!(streak_near([0.0, 0.0, 20.0], [10.0, 0.0, 0.0], 1.0), 0.0);
         assert_eq!(streak_near([0.0, 0.0, 1.0], [10.0, 0.0, 0.0], 0.0), 1.0);
+    }
+
+    #[test]
+    fn diag_notes_why_a_mesh_left_the_gpu_path() {
+        // shiny: not kept on the GPU as a hooked mesh, lit on the CPU (ends VR multiview)
+        let mut sc = textured_square(r#", "smooth": true, "shiny": 0.5"#);
+        sc.mesh_ok = true;
+        sc.mesh_gpu = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert!(sc.paths.is_empty(), "nothing noted without diag");
+        sc.diag = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert_eq!(sc.paths.len(), 1);
+        let n = &sc.paths[0];
+        assert_eq!((n.id.as_str(), n.path, n.why_hook), ("sq", "cpu-hook", "shiny or env"));
+        assert_eq!((n.why, n.lost), ("the host draws no GPU meshes", ""));
+        assert!(n.ends_multiview());
+        // on the GPU (gdraws): nothing noted
+        sc.gpu_ok = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert!(sc.paths.is_empty(), "{:?}", sc.paths);
+        // a picture on a mesh without uvs: left out on every path, which the note says
+        let mut sc = Scene::new();
+        sc.command("add", &rg_core::json::parse(r##"{ "id": "b", "shape": "box", "texture": "img/p.png" }"##));
+        sc.gl = true;
+        sc.gpu_ok = true;
+        sc.diag = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert_eq!((sc.paths.len(), sc.paths[0].path, sc.paths[0].lost), (1, "gpu", "its picture: the mesh has no uvs (give uvs, or uvWorld)"));
+        // see-through: on the CPU, not ending multiview
+        let mut sc = textured_square(r#", "opacity": 0.5"#);
+        sc.gpu_ok = true;
+        sc.diag = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert_eq!(sc.paths.len(), 1);
+        assert_eq!((sc.paths[0].path, sc.paths[0].why), ("see-through", "see-through (opacity below 1)"));
+        assert!(!sc.paths[0].ends_multiview());
+        // out of focus: drawn without its picture, which the note says
+        let mut sc = textured_square(r#", "blur": 30"#);
+        sc.gpu_ok = true;
+        sc.blur_ok = true;
+        sc.diag = true;
+        sc.render(&mut DrawStream::new(), 400.0, 400.0);
+        assert_eq!((sc.paths[0].path, sc.paths[0].lost), ("blur", "its picture, normal map and hook (drawn plain)"));
     }
 
     #[test]
