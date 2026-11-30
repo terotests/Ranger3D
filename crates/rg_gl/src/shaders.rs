@@ -94,9 +94,11 @@ out vec4 v;
 // light adds under premultiplied blending; solid faces have alpha 1
 void main() { float g = step(1.5, d); v = vec4(c, 1.0 - g); gl_Position = vec4(p * xf.xy + xf.zw, (d - 2.0 * g) * 2.0 - 1.0, 1.0); }";
 
-/// VR, both eyes in one pass (OVR_multiview2): the first eye's triangles
-/// (before `split`) then the second's, each drawn only into its own view
-/// (the other's are put outside the picture) at its own units (`xfs`).
+/// VR, both eyes in one pass (OVR_multiview2): one eye's triangles a draw
+/// (`only`), drawn only into its own view (in the other they are put outside
+/// the picture) at its own units (`xfs`). Not by gl_VertexID: on the Quest
+/// (Adreno) draws that do not start at corner 0 seemed to lose the second eye's
+/// triangles in some of the screen's tiles (vertical saw-teeth, right eye).
 pub const TRIS_MV_VS: &str = "#version 300 es
 #extension GL_OVR_multiview2 : require
 layout(num_views = 2) in;
@@ -104,27 +106,27 @@ layout(location = 0) in vec2 p;
 layout(location = 1) in float d;
 layout(location = 2) in vec3 c;
 uniform vec4 xfs[2];
-uniform int split;
+uniform int only;
 out vec4 v;
 void main() {
   int view = int(gl_ViewID_OVR);
   float g = step(1.5, d);
   v = vec4(c, 1.0 - g);
   vec4 xf = xfs[view];
-  gl_Position = ((gl_VertexID < split) == (view == 0)) ? vec4(p * xf.xy + xf.zw, (d - 2.0 * g) * 2.0 - 1.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+  gl_Position = view == only ? vec4(p * xf.xy + xf.zw, (d - 2.0 * g) * 2.0 - 1.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
 }";
 
-/// VR, both eyes in one pass: the panel's corners for the first eye (before `split`) then the second's.
+/// VR, both eyes in one pass: one eye's panel corners a draw (`only`, as TRIS_MV_VS).
 pub const PANEL_MV_VS: &str = "#version 300 es
 #extension GL_OVR_multiview2 : require
 layout(num_views = 2) in;
 layout(location = 0) in vec4 p;
 layout(location = 1) in vec2 uv;
-uniform int split;
+uniform int only;
 out vec2 t;
 void main() {
   t = uv;
-  gl_Position = ((gl_VertexID < split) == (int(gl_ViewID_OVR) == 0)) ? vec4(p.xy, 0.0, p.w) : vec4(2.0, 2.0, 2.0, 1.0);
+  gl_Position = int(gl_ViewID_OVR) == only ? vec4(p.xy, 0.0, p.w) : vec4(2.0, 2.0, 2.0, 1.0);
 }";
 
 pub const TRIS_FS: &str = "#version 300 es

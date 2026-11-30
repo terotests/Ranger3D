@@ -270,7 +270,7 @@ pub struct Renderer {
     panel_vbo: u32,
     /// VR, both eyes in one pass: the triangles' and the panel's programs
     /// (0: not made yet, u32::MAX: they do not compile here) and their
-    /// uniforms (xfs[0], xfs[1], split; split)
+    /// uniforms (xfs[0], xfs[1], only; only)
     mv_tris: u32,
     mv_panel: u32,
     mv_u: [i32; 4],
@@ -1665,7 +1665,7 @@ impl Renderer {
             } else {
                 self.mv_tris = t;
                 self.mv_panel = p;
-                self.mv_u = [gl::uniform_location(t, "xfs[0]"), gl::uniform_location(t, "xfs[1]"), gl::uniform_location(t, "split"), gl::uniform_location(p, "split")];
+                self.mv_u = [gl::uniform_location(t, "xfs[0]"), gl::uniform_location(t, "xfs[1]"), gl::uniform_location(t, "only"), gl::uniform_location(p, "only")];
             }
         }
         self.mv_tris != u32::MAX
@@ -1703,8 +1703,8 @@ impl Renderer {
         let pics = self.pictures_of(gdraw_pictures(&draws), None);
         let mv = [0, 1].map(|i| meshes::MvEye { gdraws: eyes[i].gdraws, genv: eyes[i].genv, env: eyes[i].env, cam: eyes[i].cam, xf: xf[i] });
         self.calls += self.meshes.draw_multiview(&mv, &pics, false);
-        // the triangles: both eyes' in one buffer, each into its own view (by
-        // the corner's index); `ranges` of corners drawn, None: all
+        // the triangles: both eyes' in one buffer, each eye's drawn into its
+        // own view (`only`); `ranges` of corners drawn and their eye
         let upload = |r: &mut Renderer, t0: &[f32], t1: &[f32], depth: bool| -> i32 {
             if depth {
                 gl::enable(gl::DEPTH_TEST);
@@ -1722,13 +1722,13 @@ impl Renderer {
             gl::buffer_data(gl::ARRAY_BUFFER, tb, gl::STREAM_DRAW);
             (t.len() / 6) as i32
         };
-        let draw = |r: &mut Renderer, split: usize, ranges: &[(i32, i32)]| {
+        let draw = |r: &mut Renderer, ranges: &[(i32, i32, i32)]| {
             gl::use_program(r.mv_tris);
             gl::uniform4f(r.mv_u[0], xf[0][0], xf[0][1], xf[0][2], xf[0][3]);
             gl::uniform4f(r.mv_u[1], xf[1][0], xf[1][1], xf[1][2], xf[1][3]);
-            gl::uniform1i(r.mv_u[2], split as i32);
             gl::bind_vertex_array(r.tris_vao);
-            for &(from, to) in ranges.iter().filter(|(a, b)| b > a) {
+            for &(from, to, eye) in ranges.iter().filter(|(a, b, _)| b > a) {
+                gl::uniform1i(r.mv_u[2], eye);
                 gl::draw_arrays(gl::TRIANGLES, from, to - from);
                 r.calls += 1;
             }
@@ -1738,7 +1738,8 @@ impl Renderer {
                 return;
             }
             let n = upload(r, t0, t1, depth);
-            draw(r, t0.len() / 6, &[(0, n)]);
+            let s = (t0.len() / 6) as i32;
+            draw(r, &[(0, s, 0), (s, n, 1)]);
         };
         // the GPU particles after each eye's solid triangles, before its see-through ones
         let late = [0, 1].map(|i| meshes::late_at(eyes[i].gdraws, eyes[i].genv));
@@ -1747,10 +1748,10 @@ impl Renderer {
             let a0 = late[0].map_or(n0, |a| (a as i32).min(n0));
             let a1 = late[1].map_or(n1, |a| (a as i32).min(n1));
             upload(self, eyes[0].tris, eyes[1].tris, true);
-            draw(self, n0 as usize, &[(0, a0), (n0, n0 + a1)]);
+            draw(self, &[(0, a0, 0), (n0, n0 + a1, 1)]);
             self.calls += self.meshes.draw_multiview(&mv, &pics, true);
             gl::depth_mask(true);
-            draw(self, n0 as usize, &[(a0, n0), (n0 + a1, n0 + n1)]);
+            draw(self, &[(a0, n0, 0), (n0 + a1, n0 + n1, 1)]);
         } else {
             pass(self, eyes[0].tris, eyes[1].tris, true);
         }
@@ -1762,15 +1763,20 @@ impl Renderer {
                 gl::depth_mask(false);
                 let q: Vec<f32> = c0.iter().chain(c1.iter()).flat_map(|v| v.iter().copied()).collect();
                 gl::use_program(self.mv_panel);
-                gl::uniform1i(self.mv_u[3], c0.len() as i32);
                 gl::active_texture(gl::TEXTURE0);
                 gl::bind_texture(gl::TEXTURE_2D, tex);
                 gl::bind_vertex_array(self.panel_vao);
                 gl::bind_buffer(gl::ARRAY_BUFFER, self.panel_vbo);
                 let qb = unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q.len() * 4) };
                 gl::buffer_data(gl::ARRAY_BUFFER, qb, gl::STREAM_DRAW);
-                gl::draw_arrays(gl::TRIANGLES, 0, (c0.len() + c1.len()) as i32);
-                self.calls += 1;
+                let (s, n) = (c0.len() as i32, (c0.len() + c1.len()) as i32);
+                for (from, to, eye) in [(0, s, 0), (s, n, 1)] {
+                    if to > from {
+                        gl::uniform1i(self.mv_u[3], eye);
+                        gl::draw_arrays(gl::TRIANGLES, from, to - from);
+                        self.calls += 1;
+                    }
+                }
             }
         }
         pass(self, eyes[0].over, eyes[1].over, false);
