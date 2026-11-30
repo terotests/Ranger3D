@@ -244,17 +244,27 @@ void main() {
     }
   }
   if (ice > 0.0) { cf += tf * ice * icecol; zsum += tf * ice * tice; wsum += tf * ice; tf *= 1.0 - ice; }
-  // the clouds' shadows on the ground
+  // the clouds' shadows on the ground. The cloud with its billows (at a coarse level) is looked up
+  // along the sun's way at four heights through the layer, each a little to the side of the last, so
+  // the shadow has the cloud's own outline with a soft edge (with the smooth dome alone it was a hard
+  // dark oval beside a fluffy cloud). What the shadow takes is the sun's share of the ground's light,
+  // and like the ground itself it fades into the haze far away.
   float zfar = wsum > 0.004 ? zsum / wsum : BIG;
   if (tg < range && u_par2.y > 0.0 && u_sun.y > 0.08 && tf > 0.05) {
     vec3 pg = d * tg;
-    float lod = clamp(log2(tg / 2500.0), 0.0, 5.0) + 1.0;
+    float lod = clamp(log2(tg / 2500.0), 0.0, 5.0) + 2.0;
+    vec3 side = normalize(cross(u_sun, vec3(0.0, 1.0, 0.0)) + vec3(1e-4, 0.0, 0.0));
+    vec3 side2 = cross(u_sun, side);
     float tau = 0.0;
-    for (int i = 0; i < 3; i++) {
-      float hh = mix(base, top, 0.2 + 0.25 * float(i));
-      tau += soft(pg + u_sun * (hh / u_sun.y), lod);
+    for (int i = 0; i < 4; i++) {
+      float fi = float(i);
+      float hh = mix(base, top, 0.12 + 0.22 * fi);
+      vec2 o = vec2(cos(fi * 2.4), sin(fi * 2.4)) * (60.0 + 40.0 * fi) * u_par.z;
+      float h3, m3;
+      tau += cloud(pg + u_sun * (hh / u_sun.y) + side * o.x + side2 * o.y, lod, false, h3, m3);
     }
-    float sh = (1.0 - exp(-tau * (top - base) / u_sun.y * dens * 0.2)) * u_par2.y * (1.0 - smoothstep(0.4, 1.0, tg / min(range * 0.6, 9000.0 + 5.0 * c)));
+    float sh = smoothstep(0.0, 1.0, 1.0 - exp(-tau * (top - base) / u_sun.y * dens * 0.05));
+    sh *= u_par2.y * exp(-tg * u_par2.x * 0.8) * (1.0 - smoothstep(0.4, 1.0, tg / min(range * 0.6, 9000.0 + 5.0 * c)));
     // (a little nearer than the ground itself, so that the ground's own depth does not hide it)
     if (wsum <= 0.004) zfar = tg * 0.97;
     tf *= 1.0 - sh;
