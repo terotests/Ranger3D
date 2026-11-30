@@ -63,7 +63,7 @@ fn pieces_of(text: &str) -> Vec<&str> {
 const ATLAS: i32 = 2048;
 /// pictures kept on the GPU, the least recently drawn dropped past this many bytes
 const IMAGE_BUDGET: usize = 128 * 1024 * 1024;
-/// frames a picture stays after it was last drawn, whatever the budget
+/// frames a picture stays after it was last drawn, while under 1.5 × the budget
 const KEEP_FRAMES: u64 = 180;
 
 /// A picture asked of the host.
@@ -655,17 +655,29 @@ impl Renderer {
     }
 
     /// Drops the least recently drawn pictures past the budget, but never one
-    /// drawn in the last KEEP_FRAMES frames (~2–4 s): a picture left out for a
-    /// frame or two (a culled globe or mesh) and dropped was decoded again
-    /// every few seconds (a 2048×1024 JPEG, 19–38 ms on a Mali tablet).
+    /// drawn in the last KEEP_FRAMES frames (~2–4 s) while the pictures stay
+    /// under 1.5 × the budget: a picture left out for a frame or two (a culled
+    /// globe or mesh) and dropped was decoded again every few seconds (a
+    /// 2048×1024 JPEG, 19–38 ms on a Mali tablet). Past that only this frame's
+    /// and the last one's stay.
     fn evict(&mut self) {
         if self.pic_bytes <= IMAGE_BUDGET {
             return;
         }
-        let mut old: Vec<(u64, String)> = self.pics.iter().filter(|(_, p)| p.used + KEEP_FRAMES < self.frame).map(|(k, p)| (p.used, k.clone())).collect();
+        self.evict_to(IMAGE_BUDGET * 3 / 4, KEEP_FRAMES);
+        if self.pic_bytes > IMAGE_BUDGET * 3 / 2 {
+            self.evict_to(IMAGE_BUDGET * 3 / 2, 1);
+        }
+    }
+
+    /// The least recently drawn pictures not drawn in the last `keep` frames, until `bytes` or less.
+    fn evict_to(&mut self, bytes: usize, keep: u64) {
+        let frame = self.frame;
+        let mut old: Vec<(u64, &String)> = self.pics.iter().filter(|(_, p)| p.used + keep < frame).map(|(k, p)| (p.used, k)).collect();
         old.sort();
-        for (_, k) in old {
-            if self.pic_bytes <= IMAGE_BUDGET * 3 / 4 {
+        let old: Vec<String> = old.into_iter().map(|(_, k)| k.clone()).collect();
+        for k in old {
+            if self.pic_bytes <= bytes {
                 break;
             }
             if let Some(p) = self.pics.remove(&k) {
