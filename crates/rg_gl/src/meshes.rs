@@ -95,8 +95,8 @@ struct GProg {
     textured: i32,
     env: Vec<i32>,
     u: HashMap<String, i32>,
-    /// rg_mat rg_uvk (the object's place and normals are per instance: `INST`)
-    obj: [i32; 2],
+    /// rg_mat rg_uvk rg_span (the object's place and normals are per instance: `INST`)
+    obj: [i32; 3],
     /// rg_vr rg_vu rg_vf rg_proj rg_depth rg_fog rg_fogc rg_l rg_nl
     frame: [i32; 9],
     /// multiview: each view's `MV_U` (empty for one view)
@@ -173,7 +173,7 @@ pub struct Meshes {
 
 /// An instance: its place (`GDraw::m`, 12) and normals' matrix (`GDraw::n`, 9),
 /// gmesh.vs attributes 6…12.
-const INST: usize = 27;
+const INST: usize = 31;
 
 fn compile(vs_path: &str, fs_path: &str) -> Result<u32, String> {
     compile_with(vs_path, fs_path, "")
@@ -220,9 +220,10 @@ fn group_draws(draws: &[GDraw]) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     // (particles: each a draw of its own, after the solid meshes)
     let parts: Vec<Vec<usize>> = draws.iter().enumerate().filter(|(_, d)| d.parts.is_some()).map(|(i, _)| vec![i]).collect();
-    let mut at: HashMap<(u64, bool, &str, &str, (&str, &str), [u32; 7]), usize> = HashMap::new();
+    let mut at: HashMap<(u64, bool, &str, &str, (&str, &str), [u32; 8]), usize> = HashMap::new();
     for (i, d) in draws.iter().enumerate().filter(|(_, d)| d.parts.is_none()) {
-        let m = [d.mat[0].to_bits(), d.mat[1].to_bits(), d.mat[2].to_bits(), d.mat[3].to_bits(), d.uv[0].to_bits(), d.uv[1].to_bits(), d.normal_k.to_bits()];
+        // (bent and stiff objects of one mesh apart: the stiff ones' span is 0)
+        let m = [d.mat[0].to_bits(), d.mat[1].to_bits(), d.mat[2].to_bits(), d.mat[3].to_bits(), d.uv[0].to_bits(), d.uv[1].to_bits(), d.normal_k.to_bits(), d.span[1].to_bits()];
         let pics = if d.hook { (d.texture.as_str(), d.normal_map.as_str()) } else { ("", "") };
         let k = (d.mesh.id, d.hook, d.key.as_str(), if d.hook { d.uniforms.as_str() } else { "" }, pics, m);
         match at.get(&k) {
@@ -504,7 +505,7 @@ impl Meshes {
                 Ok(id) => {
                     let loc = |n: &str| gl::uniform_location(id, n);
                     let env = ENV.iter().map(|(name, _)| loc(name)).collect();
-                    let obj = ["rg_mat", "rg_uvk"].map(loc);
+                    let obj = ["rg_mat", "rg_uvk", "rg_span"].map(loc);
                     let frame = ["rg_vr", "rg_vu", "rg_vf", "rg_proj", "rg_depth", "rg_fog", "rg_fogc", "rg_l", "rg_nl"].map(loc);
                     let mvl = if mv {
                         (0..2).flat_map(|v| MV_U.iter().map(move |n| if *n == "rg_ls" { format!("rg_ls[{}]", v * 40) } else { format!("{}[{}]", n, v) })).map(|n| loc(&n)).collect()
@@ -641,6 +642,7 @@ impl Meshes {
                 inst.extend_from_slice(&draws[i].n);
                 inst.extend_from_slice(&draws[i].tint);
                 inst.extend_from_slice(&draws[i].uvo);
+                inst.extend_from_slice(&draws[i].bend);
             }
         }
         if self.ginst == 0 {
@@ -679,7 +681,7 @@ impl Meshes {
                 gl::attrib_pointer(i, size, gl::FLOAT, false, (GSTRIDE * 4) as i32, off);
             }
             // the instances' place, normals, tint and places' offset, one each
-            for i in 6..15u32 {
+            for i in 6..16u32 {
                 gl::enable_attrib(i);
                 gl::attrib_divisor(i, 1);
             }
@@ -696,9 +698,10 @@ impl Meshes {
     /// One group's draw (its program in use, the frame's uniforms set): the
     /// object's own uniforms and picture, then `n` instances from `first`.
     #[allow(clippy::too_many_arguments)]
-    fn draw_group(&mut self, d: &GDraw, key: &str, id: u32, obj: [i32; 2], texl: i32, texdl: i32, pics: &HashMap<String, u32>, vao: u32, count: i32, first: usize, n: usize) -> u32 {
+    fn draw_group(&mut self, d: &GDraw, key: &str, id: u32, obj: [i32; 3], texl: i32, texdl: i32, pics: &HashMap<String, u32>, vao: u32, count: i32, first: usize, n: usize) -> u32 {
         gl::uniform4f(obj[0], d.mat[0], d.mat[1], d.mat[2], d.mat[3]);
         gl::uniformn(obj[1], &d.uv);
+        gl::uniformn(obj[2], &d.span);
         if d.hook {
             // (the normal map set up first: that binds it on unit 0 the first time)
             let bump = self.gprogs.get(key).and_then(|p| p.as_ref()).map_or([-1, -1], |p| p.bump);
@@ -722,6 +725,7 @@ impl Meshes {
         for k in 0..9u32 {
             gl::attrib_pointer(6 + k, 3, gl::FLOAT, false, (INST * 4) as i32, (first * INST + k as usize * 3) * 4);
         }
+        gl::attrib_pointer(15, 4, gl::FLOAT, false, (INST * 4) as i32, (first * INST + 27) * 4);
         gl::draw_arrays_instanced(gl::TRIANGLES, 0, count, n as i32);
         1
     }
@@ -903,7 +907,7 @@ impl Meshes {
         if self.gprog("shadow").is_none() {
             return 0;
         }
-        let (id, sl) = self.gprogs.get("shadow").and_then(|p| p.as_ref()).map(|p| (p.id, p.shadow)).unwrap();
+        let (id, sl, span) = self.gprogs.get("shadow").and_then(|p| p.as_ref()).map(|p| (p.id, p.shadow, p.obj[2])).unwrap();
         self.calls_made += 1;
         let now = self.calls_made;
         gl::bind_framebuffer(self.shadow_fbo);
@@ -936,6 +940,8 @@ impl Meshes {
             for k in 0..9u32 {
                 gl::attrib_pointer(6 + k, 3, gl::FLOAT, false, (INST * 4) as i32, (first * INST + k as usize * 3) * 4);
             }
+            gl::attrib_pointer(15, 4, gl::FLOAT, false, (INST * 4) as i32, (first * INST + 27) * 4);
+            gl::uniformn(span, &casters[g[0]].span);
             gl::draw_arrays_instanced(gl::TRIANGLES, 0, count, g.len() as i32);
             calls += 1;
         }
@@ -1078,7 +1084,7 @@ mod tests {
         use rg_shader::gpu::{GDraw, GMesh, GENV};
         use std::rc::Rc;
         let mut m = Meshes::default();
-        let draw = |mesh: &Rc<GMesh>| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: false, key: String::new(), uniforms: String::new(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, tint: [1.0; 3], uvo: [0.0; 3], parts: None };
+        let draw = |mesh: &Rc<GMesh>| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: false, key: String::new(), uniforms: String::new(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, tint: [1.0; 3], uvo: [0.0; 3], bend: [0.0; 4], span: [0.0; 2], parts: None };
         let a = Rc::new(GMesh { id: 1, data: vec![0.0; GSTRIDE * 3] });
         let b = Rc::new(GMesh { id: 2, data: vec![0.0; GSTRIDE * 6] });
         m.set_gdraws(&[draw(&a), draw(&b)], &[0.0; GENV]);
@@ -1100,7 +1106,7 @@ mod tests {
         let mut m = Meshes::default();
         let fish = Rc::new(GMesh { id: 1, data: vec![0.0; GSTRIDE * 3] });
         let rock = Rc::new(GMesh { id: 2, data: vec![0.0; GSTRIDE * 3] });
-        let draw = |mesh: &Rc<GMesh>, u: &str| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: true, key: "fish".into(), uniforms: u.into(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, tint: [1.0; 3], uvo: [0.0; 3], parts: None };
+        let draw = |mesh: &Rc<GMesh>, u: &str| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: true, key: "fish".into(), uniforms: u.into(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, tint: [1.0; 3], uvo: [0.0; 3], bend: [0.0; 4], span: [0.0; 2], parts: None };
         // seventy fish of one kind, a rock among them, and a kind of its own uniforms
         let mut d: Vec<GDraw> = (0..70).map(|_| draw(&fish, "silver:1")).collect();
         d.insert(30, draw(&rock, "silver:1"));
