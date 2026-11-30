@@ -16,7 +16,9 @@ void main() {
     o = (texture(u_near, t) * 2.0 + texture(u_near, t + e) + texture(u_near, t - e) + texture(u_near, t + vec2(e.x, -e.y)) + texture(u_near, t + vec2(-e.x, e.y))) / 6.0;
     gl_FragDepth = 0.0;
   } else {
-    o = texture(u_far, t);
+    // (the clouds' edges and shadows soft as the mist: five samples; the depth stays the pixel's own)
+    vec2 e = 1.3 / vec2(textureSize(u_far, 0));
+    o = (texture(u_far, t) * 2.0 + texture(u_far, t + e) + texture(u_far, t - e) + texture(u_far, t + vec2(e.x, -e.y)) + texture(u_far, t + vec2(-e.x, e.y))) / 6.0;
     // (the depth is two bytes: read whole, never blended between pixels)
     vec4 d = texelFetch(u_depth, ivec2(t * vec2(textureSize(u_depth, 0))), 0);
     gl_FragDepth = (d.r * 65280.0 + d.g * 255.0) / 65535.0;
