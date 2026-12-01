@@ -1,0 +1,9 @@
+# name | scene | rg shot options (besides --at 0.5 --out)
+# Each case's picture is compared with expected/<name>.png and each line of
+# expected/<name>.expect must appear in rg shot's output.
+material        | material    | --paths
+transparent     | transparent | --paths
+additive        | additive    | --paths
+multiview-gpu   | multiview   | --vr
+multiview-blur  | multiview   | --vr --set mode=blur
+stereo          | stereo      | --vr

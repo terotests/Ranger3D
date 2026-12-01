@@ -3419,6 +3419,8 @@ impl Scene {
             "its picture: the mesh has no uvs (give uvs, or uvWorld)"
         } else if blurred && (Self::textured(o) || Self::bumped(o) || !o.shader.is_empty()) {
             "its picture, normal map and hook (drawn plain)"
+        } else if o.opacity < 1.0 && (Self::textured(o) || Self::bumped(o) || !o.shader.is_empty()) {
+            "its picture, normal map and hook (see-through faces are drawn plain)"
         } else {
             ""
         }
@@ -5075,6 +5077,7 @@ mod mesh_tests {
         sc.render(&mut DrawStream::new(), 400.0, 400.0);
         assert_eq!(sc.paths.len(), 1);
         assert_eq!((sc.paths[0].path, sc.paths[0].why), ("see-through", "see-through (opacity below 1)"));
+        assert_eq!(sc.paths[0].lost, "its picture, normal map and hook (see-through faces are drawn plain)");
         assert!(!sc.paths[0].ends_multiview());
         // out of focus: drawn without its picture, which the note says
         let mut sc = textured_square(r#", "blur": 30"#);

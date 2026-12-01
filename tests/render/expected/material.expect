@@ -1,0 +1,5 @@
+# the out-of-focus and see-through quads lose their picture, the box has no uvs: all said
+mesh=blurred path=blur why=out of focus (blur) LOST=its picture, normal map and hook (drawn plain)
+mesh=glass path=see-through why=see-through (opacity below 1) LOST=its picture, normal map and hook (see-through faces are drawn plain)
+mesh=nouv path=gpu LOST=its picture: the mesh has no uvs (give uvs, or uvWorld)
+rg.three meshes: 3 GPU, 1 GPU-hook, 0 CPU-hook, 1 blur, 1 see-through, 0 CPU
