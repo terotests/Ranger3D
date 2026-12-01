@@ -44,6 +44,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             RangerGames/target
+            Ranger3D/target
           key: ${{ runner.os }}-r3d-${{ hashFiles('RangerGames/scripts/setup.sh', 'RangerGames/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-r3d-
       - name: Software GL for the render tests (Mesa llvmpipe)
@@ -51,9 +52,12 @@ jobs:
       - name: Dependencies (RangerGames' pins, this checkout as Ranger3D)
         working-directory: RangerGames
         run: RANGER3D_DIR=../Ranger3D bash scripts/setup.sh
-      - name: Engine tests (Ranger3D crates and RangerGames' engine)
+      - name: Ranger3D's own tests
+        working-directory: Ranger3D
+        run: cargo test -p rg_core -p rg_shader -p rg3d -p rg_gl
+      - name: RangerGames' engine tests against this Ranger3D
         working-directory: RangerGames
-        run: cargo test -p rg_core -p rg_shader -p rg3d -p rg_gl -p rg_engine
+        run: cargo test -p rg_core -p rg_shader -p rg3d -p rg_engine
       - name: rg_core stays in Ranger's Rust subset
         working-directory: Ranger3D
         run: bash scripts/check-ranger.sh

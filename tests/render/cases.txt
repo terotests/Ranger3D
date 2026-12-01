@@ -7,3 +7,5 @@ additive        | additive    | --paths
 multiview-gpu   | multiview   | --vr
 multiview-blur  | multiview   | --vr --set mode=blur
 stereo          | stereo      | --vr
+globes          | globes      | --paths
+globes-cpu      | globes      | --no-gpu-meshes

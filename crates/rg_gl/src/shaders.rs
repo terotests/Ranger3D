@@ -91,8 +91,10 @@ uniform vec4 xf;
 out vec4 v;
 // see-through faces (an engine's flame) come last with depth + 2 and their
 // colour already times their opacity: drawn at depth - 2, alpha 0, so their
-// light adds under premultiplied blending; solid faces have alpha 1
-void main() { float g = step(1.5, d); v = vec4(c, 1.0 - g); gl_Position = vec4(p * xf.xy + xf.zw, (d - 2.0 * g) * 2.0 - 1.0, 1.0); }";
+// light adds under premultiplied blending; solid faces have alpha 1. Depth + 4:
+// a face that writes only its depth (a planet's front, scene3d.rs), black with
+// alpha 0, so it leaves the colour as it is
+void main() { float g = step(1.5, d), q = step(3.5, d); v = vec4(c * (1.0 - q), 1.0 - g); gl_Position = vec4(p * xf.xy + xf.zw, (d - 2.0 * g - 2.0 * q) * 2.0 - 1.0, 1.0); }";
 
 /// VR, both eyes in one pass (OVR_multiview2): the first eye's triangles
 /// (before `split`) then the second's, each drawn only into its own view
@@ -108,10 +110,10 @@ uniform int split;
 out vec4 v;
 void main() {
   int view = int(gl_ViewID_OVR);
-  float g = step(1.5, d);
-  v = vec4(c, 1.0 - g);
+  float g = step(1.5, d), q = step(3.5, d);
+  v = vec4(c * (1.0 - q), 1.0 - g);
   vec4 xf = xfs[view];
-  gl_Position = ((gl_VertexID < split) == (view == 0)) ? vec4(p * xf.xy + xf.zw, (d - 2.0 * g) * 2.0 - 1.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+  gl_Position = ((gl_VertexID < split) == (view == 0)) ? vec4(p * xf.xy + xf.zw, (d - 2.0 * g - 2.0 * q) * 2.0 - 1.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
 }";
 
 /// VR, both eyes in one pass: the panel's corners for the first eye (before `split`) then the second's.
