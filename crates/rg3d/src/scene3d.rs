@@ -2748,7 +2748,7 @@ impl Scene {
     /// Where the see-through triangles (depth 2…3, the last ones) that go over a JSX
     /// world start in `tris` (after the solid ones and the backdrop's).
     pub fn through_from(&self) -> usize {
-        (0..self.tris.len() / 18).find(|&c| self.tris[c * 18 + 2] >= 1.5).map(|c| c * 18 + self.through_back).unwrap_or(self.tris.len())
+        (0..self.tris.len() / 18).find(|&c| (1.5..3.5).contains(&self.tris[c * 18 + 2])).map(|c| c * 18 + self.through_back).unwrap_or(self.tris.len())
     }
 
     /// With screen passes, the 3D layer command at `lay` (if one was written)
@@ -3419,6 +3419,8 @@ impl Scene {
             "its picture: the mesh has no uvs (give uvs, or uvWorld)"
         } else if blurred && (Self::textured(o) || Self::bumped(o) || !o.shader.is_empty()) {
             "its picture, normal map and hook (drawn plain)"
+        } else if o.opacity < 1.0 && (Self::textured(o) || Self::bumped(o) || !o.shader.is_empty()) {
+            "its picture, normal map and hook (see-through faces are drawn plain)"
         } else {
             ""
         }
@@ -3834,8 +3836,9 @@ impl Scene {
         }
         // the planets are drawn before the shapes (by the stream, without
         // depth): their balls' fronts go into the depth buffer here as
-        // invisible faces (depth + 2: alpha 0 and black, so they add nothing),
-        // so that a shape behind a planet is hidden and one in front is not
+        // invisible faces (depth + 4: they write only their depth, rg_gl
+        // TRIS_VS; the GL host draws them before its GPU meshes too), so that a
+        // shape behind a planet is hidden and one in front is not
         {
             for p in self.planets.iter() {
                 let c = to_view(p.pos);
@@ -3862,7 +3865,7 @@ impl Scene {
                 let put = |tris: &mut Vec<f32>, v: V3| {
                     let x = cx + v[0] / v[2] * focal;
                     let y = cy - v[1] / v[2] * focal;
-                    tris.extend_from_slice(&[x as f32, y as f32, (depth(v[2]) + 2.0) as f32, 0.0, 0.0, 0.0]);
+                    tris.extend_from_slice(&[x as f32, y as f32, (depth(v[2]) + 4.0) as f32, 0.0, 0.0, 0.0]);
                 };
                 for i in 0..nr {
                     for j in 0..ns {
@@ -5075,6 +5078,7 @@ mod mesh_tests {
         sc.render(&mut DrawStream::new(), 400.0, 400.0);
         assert_eq!(sc.paths.len(), 1);
         assert_eq!((sc.paths[0].path, sc.paths[0].why), ("see-through", "see-through (opacity below 1)"));
+        assert_eq!(sc.paths[0].lost, "its picture, normal map and hook (see-through faces are drawn plain)");
         assert!(!sc.paths[0].ends_multiview());
         // out of focus: drawn without its picture, which the note says
         let mut sc = textured_square(r#", "blur": 30"#);
@@ -5326,7 +5330,7 @@ mod mesh_tests {
     #[test]
     fn a_planet_hides_the_shapes_behind_it_through_the_depth_buffer() {
         // the planets are drawn before the shapes, without depth: the ball's
-        // front goes into the triangles as invisible faces (depth + 2, black)
+        // front goes into the triangles as invisible faces (depth + 4, black)
         // nearer than a box behind the ball, farther than one in front of it
         let mut sc = Scene::new();
         sc.command("camera", &rg_core::json::parse(r#"{ "x": 0, "y": 0, "z": 10, "lookAt": [0, 0, 0] }"#));
@@ -5338,7 +5342,7 @@ mod mesh_tests {
         let mut out = DrawStream::new();
         sc.render(&mut out, 400.0, 400.0);
         let corners: Vec<&[f32]> = sc.tris.chunks(6).collect();
-        let cap: Vec<f32> = corners.iter().filter(|c| c[2] >= 1.5 && c[3] == 0.0 && c[4] == 0.0 && c[5] == 0.0).map(|c| c[2] - 2.0).collect();
+        let cap: Vec<f32> = corners.iter().filter(|c| c[2] >= 3.5 && c[3] == 0.0 && c[4] == 0.0 && c[5] == 0.0).map(|c| c[2] - 4.0).collect();
         let solid: Vec<f32> = corners.iter().filter(|c| c[2] < 1.5).map(|c| c[2]).collect();
         assert!(cap.len() >= 3 * 5 * 28 * 2, "{}", cap.len());
         let cap_max = cap.iter().cloned().fold(0.0f32, f32::max);
@@ -5348,7 +5352,9 @@ mod mesh_tests {
         assert!(solid.iter().any(|d| *d < cap_min) && solid.iter().any(|d| *d > cap_max), "{} {} {} {}", near_max, far_min, cap_min, cap_max);
         // the caps come before the shapes, so the depth test hides what is behind them
         let first_solid = corners.iter().position(|c| c[2] < 1.5).unwrap();
-        let last_cap = corners.iter().rposition(|c| c[2] >= 1.5 && c[3] == 0.0).unwrap();
+        let last_cap = corners.iter().rposition(|c| c[2] >= 3.5 && c[3] == 0.0).unwrap();
+        // and the see-through ones start after the shapes, not at the caps
+        assert!(sc.through_from() / 6 > first_solid, "{} {}", sc.through_from(), first_solid);
         assert!(last_cap < first_solid);
     }
 

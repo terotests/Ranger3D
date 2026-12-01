@@ -169,7 +169,9 @@ enum Step {
     Globes { from: usize, to: usize, clip: Clip },
     /// `phong`: the per-pixel lit meshes (`ptris`) first, in the same depth
     /// (`through`: where its see-through corners start, which leave the depth as it is)
-    Tris { first: i32, count: i32, through: i32, phong: bool, clip: Clip, post: Option<post::Settings> },
+    /// `caps`: the depth-only faces (depth + 4, a planet's front) among the first
+    /// corners, drawn before the GPU meshes too so that they hide those behind them
+    Tris { first: i32, count: i32, through: i32, caps: (i32, i32), phong: bool, clip: Clip, post: Option<post::Settings> },
     /// the screen passes over a whole scene (its sky, stars, globes, 3D layer
     /// and splats): from here the steps draw into the passes' picture
     PostBegin { post: post::Settings },
@@ -795,13 +797,24 @@ impl Renderer {
                 let (t0, t1) = (x.max(0.0) as usize / 6, (y.max(0.0) as usize / 6).min(tris.len() / 6));
                 let phong = w > 0.0 && self.phong != 0 && ptris.len() >= 18 * 3;
                 if t1 > t0 || phong || h > 0.0 {
-                    // the solid corners (depth under 1.5) come first
+                    // the solid corners (depth under 1.5, or depth-only ones at 4) come first
+                    let solid = |d: f32| !(1.5..3.5).contains(&d);
                     let (mut lo, mut hi) = (t0, t1.max(t0));
                     while lo < hi {
                         let m = (lo + hi) / 2;
-                        if tris[m * 6 + 2] < 1.5 { lo = m + 1 } else { hi = m }
+                        if solid(tris[m * 6 + 2]) { lo = m + 1 } else { hi = m }
                     }
                     let through = lo;
+                    // the depth-only caps: after the sky's corners, before the shapes'
+                    let mut c0 = t0;
+                    while c0 < through && tris[c0 * 6 + 2] < 3.5 && c0 < t0 + 4096 {
+                        c0 += 1;
+                    }
+                    let mut c1 = c0;
+                    while c1 < through && tris[c1 * 6 + 2] >= 3.5 {
+                        c1 += 1;
+                    }
+                    let caps = if c1 > c0 { (c0 as i32, c1 as i32) } else { (0, 0) };
                     // the screen passes (post.rs): not in a VR eye's port
                     let mut post = if self.port.is_none() { post::Settings::from_extras(extras) } else { None };
                     // (r, g: the scene's commands before and after this one, scene3d.rs
@@ -825,7 +838,7 @@ impl Renderer {
                             post = None;
                         }
                     }
-                    self.steps.push(Step::Tris { first: t0 as i32, count: t1.saturating_sub(t0) as i32, through: through as i32, phong, clip, post });
+                    self.steps.push(Step::Tris { first: t0 as i32, count: t1.saturating_sub(t0) as i32, through: through as i32, caps, phong, clip, post });
                 }
                 continue;
             }
@@ -1310,7 +1323,7 @@ impl Renderer {
                     gl::disable(gl::STENCIL_TEST);
                     self.calls += 2;
                 }
-                Step::Tris { first, count, through, phong, clip, post } => {
+                Step::Tris { first, count, through, caps, phong, clip, post } => {
                     // with screen passes the layer goes into a picture of its own first
                     let mut frame_fbo = None;
                     if let Some(ps) = post {
@@ -1336,6 +1349,14 @@ impl Renderer {
                     gl::enable(gl::DEPTH_TEST);
                     gl::depth_func(gl::LEQUAL);
                     gl::depth_mask(true);
+                    if caps.1 > caps.0 {
+                        // a planet's front into the depth first: the GPU meshes behind it are hidden
+                        gl::use_program(self.tris_prog);
+                        gl::uniform4f(self.tris_xf, xf[0], xf[1], xf[2], xf[3]);
+                        gl::bind_vertex_array(self.tris_vao);
+                        gl::draw_arrays(gl::TRIANGLES, caps.0, caps.1 - caps.0);
+                        self.calls += 1;
+                    }
                     if !meshes_drawn {
                         // (one scene's: the first 3D layer)
                         meshes_drawn = true;

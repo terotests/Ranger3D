@@ -1,0 +1,72 @@
+# Every Ranger3D change is tested against RangerGames' main, as the pinned
+# revision will be once R3D_REV is bumped: the engine's own tests, rg_core in
+# Ranger's subset, RangerGames' engine tests, every game headless, the phone's
+# build (Android, GLES 3) and the render tests (tests/render: rg shot on Mesa's
+# software GL, compared with the pictures kept there). A change that would
+# break RangerGames, or two engine branches that collide, shows here before
+# the merge instead of after the bump.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rangergames:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Ranger3D
+      - uses: actions/checkout@v4
+        with:
+          repository: terotests/RangerGames
+          ref: main
+          path: RangerGames
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            RangerGames/target
+            Ranger3D/target
+          key: ${{ runner.os }}-r3d-${{ hashFiles('RangerGames/scripts/setup.sh', 'RangerGames/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-r3d-
+      - name: Software GL for the render tests (Mesa llvmpipe)
+        run: sudo apt-get update -q && sudo apt-get install -y -q libegl1 libgles2 libegl-mesa0 libgl1-mesa-dri fonts-noto-color-emoji
+      - name: Dependencies (RangerGames' pins, this checkout as Ranger3D)
+        working-directory: RangerGames
+        run: RANGER3D_DIR=../Ranger3D bash scripts/setup.sh
+      - name: Ranger3D's own tests
+        working-directory: Ranger3D
+        run: cargo test -p rg_core -p rg_shader -p rg3d -p rg_gl
+      - name: RangerGames' engine tests against this Ranger3D
+        working-directory: RangerGames
+        run: cargo test -p rg_core -p rg_shader -p rg3d -p rg_engine
+      - name: rg_core stays in Ranger's Rust subset
+        working-directory: Ranger3D
+        run: bash scripts/check-ranger.sh
+      - name: Every game runs headless
+        working-directory: RangerGames
+        run: cargo run --release -p rg_cli -- test games 600
+      - name: Render tests (rg shot vs tests/render pictures)
+        working-directory: RangerGames
+        run: bash ../Ranger3D/tests/render/run.sh
+      - name: The phone's build compiles (Android, GLES 3)
+        working-directory: RangerGames
+        run: cargo check --target aarch64-linux-android -p rg_android
