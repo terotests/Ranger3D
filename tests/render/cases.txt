@@ -9,3 +9,4 @@ multiview-blur  | multiview   | --vr --set mode=blur
 stereo          | stereo      | --vr
 globes          | globes      | --paths
 globes-cpu      | globes      | --no-gpu-meshes
+blurlay         | blurlay     | --vr

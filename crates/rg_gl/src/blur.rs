@@ -83,12 +83,18 @@ pub fn taps(sg: f32) -> (f32, [f32; 4], [f32; 4]) {
     (w0 / sum, off, wt)
 }
 
+/// Laying a level's picture: kept half a texel inside its own part (`lim`).
+/// The picture is bigger than the part a level uses (grown, never shrunk) and
+/// holds the last larger painting past it; the smoothing at the part's top and
+/// right edges mixed that in as a sharp line (in a headset each eye paints its
+/// own size: Solar Pilot's launch, 2026-12-02, a white L at the blurred pad).
 const COPY_FS: &str = "#version 300 es
 precision highp float;
 uniform sampler2D tex;
+uniform vec4 lim;
 in vec2 t;
 out vec4 o;
-void main() { o = texture(tex, t); }";
+void main() { o = texture(tex, clamp(t, lim.xy, lim.zw)); }";
 
 /// A level's two pictures (the blur goes from one to the other and back).
 #[derive(Default)]
@@ -106,6 +112,8 @@ struct Laid {
     target: usize,
     clip: [f32; 4],
     uv: [f32; 2],
+    /// the part's texel centres at its edges (u0, v0, u1, v1)
+    lim: [f32; 4],
     depth: f32,
 }
 
@@ -119,6 +127,7 @@ pub struct Blur {
     blur_loc: [i32; 6],
     copy: u32,
     copy_depth: i32,
+    copy_lim: i32,
     vao: u32,
     vbo: u32,
     quad_vao: u32,
@@ -202,6 +211,7 @@ impl Blur {
         }
         self.blur_loc = ["dir", "w0", "lim", "depth", "off", "wt"].map(|n| gl::uniform_location(self.blur, n));
         self.copy_depth = gl::uniform_location(self.copy, "depth");
+        self.copy_lim = gl::uniform_location(self.copy, "lim");
         // the levels' triangles, as the scene's (x y | depth | r g b)
         self.vao = gl::create_vertex_array();
         gl::bind_vertex_array(self.vao);
@@ -359,6 +369,7 @@ impl Blur {
                 target: i,
                 clip: [2.0 * x as f32 / wf - 1.0, 2.0 * y as f32 / hf - 1.0, 2.0 * (x as f32 + bw) / wf - 1.0, 2.0 * (y as f32 + bh) / hf - 1.0],
                 uv,
+                lim: [0.5 / t.w as f32, 0.5 / t.h as f32, uv[0] - 0.5 / t.w as f32, uv[1] - 0.5 / t.h as f32],
                 depth: d[3].clamp(0.0, 1.0),
             });
         }
@@ -386,6 +397,7 @@ impl Blur {
         let laid = std::mem::take(&mut self.laid);
         for l in laid.iter() {
             gl::uniform1f(self.copy_depth, l.depth);
+            gl::uniform4f(self.copy_lim, l.lim[0], l.lim[1], l.lim[2], l.lim[3]);
             gl::bind_texture(gl::TEXTURE_2D, self.targets[l.target].tex[0]);
             self.quad(l.clip, l.uv);
         }

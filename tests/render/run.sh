@@ -11,7 +11,8 @@
 # RG: the rg binary (default target/release/rg, built when missing).
 # A difference is allowed up to RENDER_MAX_PERCENT (0.5) % of the pixels
 # differing by more than RENDER_TOLERANCE (24 of 255): another Mesa version
-# rounds edges a little differently. The pictures of a failed case are in
+# rounds edges a little differently; expected/<name>.max sets a case's own
+# percentage (a thin line is a few hundredths of a percent). The pictures of a failed case are in
 # target/render/ (<name>.png, <name>-diff.png).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -50,7 +51,7 @@ while IFS='|' read -r name scene opts; do
   if [[ -z "$why" ]]; then
     if [[ ! -f "$HERE/expected/$name.png" ]]; then
       why="no expected/$name.png (run.sh --update)"
-    elif ! "$RG" compare "$HERE/expected/$name.png" "$OUT/$name.png" --tolerance "$tol" --max-percent "$maxp" --out "$OUT/$name-diff.png" >"$OUT/$name-compare.txt" 2>&1; then
+    elif ! "$RG" compare "$HERE/expected/$name.png" "$OUT/$name.png" --tolerance "$tol" --max-percent "$(cat "$HERE/expected/$name.max" 2>/dev/null || echo "$maxp")" --out "$OUT/$name-diff.png" >"$OUT/$name-compare.txt" 2>&1; then
       why="picture: $(head -1 "$OUT/$name-compare.txt")"
     fi
   fi

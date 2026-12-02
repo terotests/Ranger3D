@@ -23,6 +23,7 @@ pixels red) and `<name>.txt` (rg shot's output).
 | additive | dim additive lights: rows of 1, 4, 16, 64 discs with the same total light | additive |
 | multiview | a headset: plain GPU meshes keep the one pass; an out-of-focus mesh ends it and is named | multiview-gpu, multiview-blur |
 | stereo | thin bars and a slanted ring in both eyes | stereo |
+| blurlay | an out-of-focus box cut by the view's edge, so each headset eye paints a picture of its own size: no line at the smaller picture's top and right edges (Solar Pilot launch, 2026-12-02); its own limit in `expected/blurlay.max` | blurlay |
 | globes | a planet (globe shader) with boxes in front of, behind and beside it: the one behind is hidden, on the GPU path and on the CPU path | globes, globes-cpu |
 
 The scenes are ordinary game folders: they also run on a phone or a Quest
