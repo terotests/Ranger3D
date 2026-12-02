@@ -353,10 +353,8 @@ impl Blur {
             gl::uniform1f(self.blur_loc[3], 0.5);
             for pass in 0..2 {
                 gl::bind_framebuffer(t.fbo[1 - pass]);
-                // (only the level's part is painted: the rest of the picture is kept, not invalidated)
-                if pass == 1 {
-                    gl::invalidate(false, true);
-                }
+                // painted all over: what it held need not be loaded
+                gl::invalidate(true, pass == 1);
                 gl::bind_texture(gl::TEXTURE_2D, t.tex[pass]);
                 if pass == 0 {
                     gl::uniformn(self.blur_loc[0], &[1.0 / t.w as f32, 0.0]);
@@ -369,9 +367,8 @@ impl Blur {
             self.pixels += (tw * th * 3) as u32 + (bw * bh) as u32;
             self.laid.push(Laid {
                 target: i,
-                // (to the last texels' middles: nothing past the part is ever sampled)
-                clip: [2.0 * x as f32 / wf - 1.0, 2.0 * y as f32 / hf - 1.0, 2.0 * (x as f32 + bw - 0.5 * k as f32) / wf - 1.0, 2.0 * (y as f32 + bh - 0.5 * k as f32) / hf - 1.0],
-                uv: [uv[0] - 0.5 / t.w as f32, uv[1] - 0.5 / t.h as f32],
+                clip: [2.0 * x as f32 / wf - 1.0, 2.0 * y as f32 / hf - 1.0, 2.0 * (x as f32 + bw) / wf - 1.0, 2.0 * (y as f32 + bh) / hf - 1.0],
+                uv,
                 lim: [0.5 / t.w as f32, 0.5 / t.h as f32, uv[0] - 0.5 / t.w as f32, uv[1] - 0.5 / t.h as f32],
                 depth: d[3].clamp(0.0, 1.0),
             });

@@ -8,7 +8,7 @@
 #   cd RangerGames && bash ../Ranger3D/tests/render/run.sh --update   # keep the new pictures
 #   … run.sh material                                                # one case
 #
-# RG: the rg binary (default target/release/rg, built when missing).
+# RG: the rg binary (default target/release/rg, built first).
 # A difference is allowed up to RENDER_MAX_PERCENT (0.5) % of the pixels
 # differing by more than RENDER_TOLERANCE (24 of 255): another Mesa version
 # rounds edges a little differently; expected/<name>.max sets a case's own
@@ -21,10 +21,12 @@ only=()
 for a in "$@"; do
   if [[ "$a" == "--update" ]]; then update=1; else only+=("$a"); fi
 done
-RG="${RG:-target/release/rg}"
-if [[ ! -x "$RG" ]]; then
-  cargo build --release -p rg_cli >/dev/null || exit 1
+# (built every time unless RG is given: a cached target/ holds an rg made from
+# another Ranger3D, and `cargo run -p rg_cli` builds only the rg_cli binary)
+if [[ -z "${RG:-}" ]]; then
+  cargo build --release -p rg_cli --bin rg >/dev/null || exit 1
 fi
+RG="${RG:-target/release/rg}"
 OUT=target/render
 mkdir -p "$OUT" "$HERE/expected"
 tol="${RENDER_TOLERANCE:-24}"
