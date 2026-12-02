@@ -369,8 +369,9 @@ impl Blur {
             self.pixels += (tw * th * 3) as u32 + (bw * bh) as u32;
             self.laid.push(Laid {
                 target: i,
-                clip: [2.0 * x as f32 / wf - 1.0, 2.0 * y as f32 / hf - 1.0, 2.0 * (x as f32 + bw) / wf - 1.0, 2.0 * (y as f32 + bh) / hf - 1.0],
-                uv,
+                // (to the last texels' middles: nothing past the part is ever sampled)
+                clip: [2.0 * x as f32 / wf - 1.0, 2.0 * y as f32 / hf - 1.0, 2.0 * (x as f32 + bw - 0.5 * k as f32) / wf - 1.0, 2.0 * (y as f32 + bh - 0.5 * k as f32) / hf - 1.0],
+                uv: [uv[0] - 0.5 / t.w as f32, uv[1] - 0.5 / t.h as f32],
                 lim: [0.5 / t.w as f32, 0.5 / t.h as f32, uv[0] - 0.5 / t.w as f32, uv[1] - 0.5 / t.h as f32],
                 depth: d[3].clamp(0.0, 1.0),
             });
