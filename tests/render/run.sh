@@ -63,6 +63,37 @@ while IFS='|' read -r name scene opts; do
   fi
   if [[ -n "$why" ]]; then
     echo "FAIL  $name: $why"
+    # (CI keeps no pictures it can show: the changed area's middle row, expected | got)
+    area="$(grep -o 'x [0-9]*\.\.[0-9]*, y [0-9]*\.\.[0-9]*' "$OUT/$name-compare.txt" 2>/dev/null | head -1)"
+    if [[ -n "$area" ]] && command -v python3 >/dev/null; then
+      python3 - "$HERE/expected/$name.png" "$OUT/$name.png" "$area" <<'PY' || true
+import sys, re, zlib, struct
+def png(path):
+    d = open(path, 'rb').read(); i = 8; w = h = 0; idat = b''
+    while i < len(d):
+        n, t = struct.unpack('>I4s', d[i:i + 8]); c = d[i + 8:i + 8 + n]; i += 12 + n
+        if t == b'IHDR': w, h, bits, ct = struct.unpack('>IIBB', c[:10]); bpp = 4 if ct == 6 else 3
+        elif t == b'IDAT': idat += c
+    raw = zlib.decompress(idat); rows = []; prev = bytearray(w * bpp); s = w * bpp
+    for y in range(h):
+        f = raw[y * (s + 1)]; line = bytearray(raw[y * (s + 1) + 1:(y + 1) * (s + 1)])
+        for x in range(s):
+            a = line[x - bpp] if x >= bpp else 0; b = prev[x]; c2 = prev[x - bpp] if x >= bpp else 0
+            if f == 1: line[x] = (line[x] + a) & 255
+            elif f == 2: line[x] = (line[x] + b) & 255
+            elif f == 3: line[x] = (line[x] + (a + b) // 2) & 255
+            elif f == 4:
+                p = a + b - c2; pa, pb, pc = abs(p - a), abs(p - b), abs(p - c2)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c2)) & 255
+        rows.append(line); prev = line
+    return w, bpp, rows
+x0, x1, y0, y1 = map(int, re.findall(r'\d+', sys.argv[3]))
+y = (y0 + y1) // 2
+for path in sys.argv[1:3]:
+    w, bpp, rows = png(path)
+    print('   ', path.split('/')[-1], 'row', y, ' '.join('%d:%s' % (x, tuple(rows[y][x * bpp:x * bpp + 3])) for x in range(max(0, x0 - 3), min(w, x1 + 4))))
+PY
+    fi
     failed=$((failed + 1))
   else
     echo "ok    $name"
