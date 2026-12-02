@@ -52,7 +52,7 @@ while IFS='|' read -r name scene opts; do
     if [[ ! -f "$HERE/expected/$name.png" ]]; then
       why="no expected/$name.png (run.sh --update)"
     elif ! "$RG" compare "$HERE/expected/$name.png" "$OUT/$name.png" --tolerance "$tol" --max-percent "$(cat "$HERE/expected/$name.max" 2>/dev/null || echo "$maxp")" --out "$OUT/$name-diff.png" >"$OUT/$name-compare.txt" 2>&1; then
-      why="picture: $(head -1 "$OUT/$name-compare.txt")"
+      why="picture: $(head -2 "$OUT/$name-compare.txt" | tr '\n' ' ')"
     fi
   fi
   if [[ -f "$HERE/expected/$name.expect" ]]; then
