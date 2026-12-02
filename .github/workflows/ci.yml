@@ -67,6 +67,12 @@ jobs:
       - name: Render tests (rg shot vs tests/render pictures)
         working-directory: RangerGames
         run: bash ../Ranger3D/tests/render/run.sh
+      - name: Render test pictures (a failed case's picture, diff and output)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render
+          path: RangerGames/target/render/
       - name: The phone's build compiles (Android, GLES 3)
         working-directory: RangerGames
         run: cargo check --target aarch64-linux-android -p rg_android
