@@ -353,8 +353,10 @@ impl Blur {
             gl::uniform1f(self.blur_loc[3], 0.5);
             for pass in 0..2 {
                 gl::bind_framebuffer(t.fbo[1 - pass]);
-                // painted all over: what it held need not be loaded
-                gl::invalidate(true, pass == 1);
+                // (only the level's part is painted: the rest of the picture is kept, not invalidated)
+                if pass == 1 {
+                    gl::invalidate(false, true);
+                }
                 gl::bind_texture(gl::TEXTURE_2D, t.tex[pass]);
                 if pass == 0 {
                     gl::uniformn(self.blur_loc[0], &[1.0 / t.w as f32, 0.0]);
