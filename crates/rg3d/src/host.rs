@@ -133,6 +133,50 @@ mod tests {
         assert!(h.pick(5.0, 5.0).is_empty(), "the corner is not");
     }
 
+    // a quad of two triangles in front of the camera, red and green corners
+    const QUAD: &str = r##"{"op":"geometry","id":"quad","position":[-1,-1,0, 1,-1,0, 1,1,0, -1,1,0],
+        "color":[1,0,0, 1,0,0, 0,1,0, 0,1,0],"index":[0,1,2, 0,2,3]}"##;
+
+    fn quad_tree(how: &str) -> Json {
+        let mesh = match how {
+            "child" => r##"{"t":"mesh","a":{"name":"q"},"c":[
+                {"t":"bufferGeometry","a":{"buffer":"quad"},"c":[]},
+                {"t":"meshBasicMaterial","a":{"vertexColors":true},"c":[]}]}"##,
+            _ => r##"{"t":"mesh","a":{"name":"q","geometry":{"buffer":"quad"}},"c":[
+                {"t":"meshBasicMaterial","a":{"vertexColors":true},"c":[]}]}"##,
+        };
+        parse(&format!(r##"{{"t":"scene3d","a":{{}},"c":[
+            {{"t":"perspectiveCamera","a":{{"position":[0,0,5],"fov":50,"lookAt":[0,0,0]}},"c":[]}},{}]}}"##, mesh))
+    }
+
+    #[test]
+    fn a_games_own_geometry_draws_and_picks() {
+        for how in ["child", "prop"] {
+            let mut h = Host::new();
+            let r = h.world.sync(&parse(QUAD));
+            assert_eq!(r.get("vertices").as_num(0.0), 4.0);
+            assert_eq!(r.get("triangles").as_num(0.0), 2.0);
+            h.set_scene(quad_tree(how));
+            h.frame(400.0, 400.0, 0.0);
+            assert!(h.world.drawn > 0, "{}: the quad was drawn", how);
+            assert_eq!(h.pick(200.0, 200.0).first().map(|j| j.get("name").as_str()), Some("q".to_string()), "{}", how);
+            assert!(h.pick(5.0, 5.0).is_empty(), "{}: the corner is not on it", how);
+        }
+    }
+
+    #[test]
+    fn a_disposed_geometry_is_not_drawn() {
+        let mut h = Host::new();
+        h.world.sync(&parse(QUAD));
+        h.set_scene(quad_tree("child"));
+        h.frame(400.0, 400.0, 0.0);
+        // (270, 200) is on the quad but off three.js's default 1 x 1 x 1 box
+        assert!(!h.pick(270.0, 200.0).is_empty());
+        h.world.sync(&parse(r#"{"op":"disposeGeometry","id":"quad"}"#));
+        h.frame(400.0, 400.0, 0.0);
+        assert!(h.pick(270.0, 200.0).is_empty(), "the mesh fell back to the default box");
+    }
+
     #[test]
     fn gl_output_is_triangles() {
         let mut h = Host::new();

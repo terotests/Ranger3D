@@ -29,7 +29,13 @@
 //!
 //! Geometries are RangerThree's (terotests/RangerThree, three.js's own
 //! geometry code in Rust), so a `<sphereGeometry args={[1, 32, 16]} />` has
-//! exactly three.js's vertices. glTF models, skins and clips are gltf.rs.
+//! exactly three.js's vertices.
+//! A game's own shapes (a road, terrain) are three.js's BufferGeometry:
+//! the runtime sends its attributes once (`sync` op "geometry") and the tree
+//! names it, `<mesh geometry={geo}>` or `<bufferGeometry>` with
+//! `<bufferAttribute attach="attributes-position" args={[array, 3]} />`
+//! children, both serialized as `{buffer: id}`. Corner colours (`color`)
+//! show with a material's `vertexColors`. glTF models, skins and clips are gltf.rs.
 //! Colours follow three.js's colour management: material colours are sRGB,
 //! lit in linear light, written out as sRGB.
 //!
@@ -209,11 +215,72 @@ fn local_matrix(a: &Json) -> M4 {
     gltf::compose(t, q, s)
 }
 
-/// A geometry as plain arrays (from RangerThree's BufferGeometry).
+/// A geometry as plain arrays (from RangerThree's BufferGeometry, or a
+/// game's own BufferGeometry: `buffer_geo`).
 pub struct Geo {
     pub pos: Vec<V3>,
     pub nrm: Vec<V3>,
     pub tris: Vec<u32>,
+    /// corner colours in linear light (a game's `color` attribute), drawn
+    /// when the material has `vertexColors`
+    pub col: Option<Vec<V3>>,
+}
+
+/// The numbers of a geometry attribute in a request ([] when it is not there).
+fn nums(v: &Json) -> Vec<f32> {
+    match v {
+        Json::Arr(a) => a.iter().map(|x| x.as_num(0.0) as f32).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A game's own geometry (THREE.BufferGeometry, `<bufferGeometry>`): from
+/// {position: [x, y, z, …], normal?, color?, colorSize? (3 or 4), index?}.
+/// Without `normal` the corners get smooth normals (three.js's
+/// computeVertexNormals: the faces around a corner, weighted by area);
+/// without `index` every three corners are a triangle.
+pub fn buffer_geo(req: &Json) -> Result<Geo, String> {
+    let p = nums(&req.get("position"));
+    if p.len() < 9 || p.len() % 3 != 0 {
+        return Err("position needs x, y, z for at least three corners".into());
+    }
+    let n = p.len() / 3;
+    let pos: Vec<V3> = (0..n).map(|i| [p[i * 3], p[i * 3 + 1], p[i * 3 + 2]]).collect();
+    let tris: Vec<u32> = match req.get("index") {
+        Json::Arr(a) if !a.is_empty() => {
+            let t: Vec<u32> = a.iter().map(|x| x.as_num(0.0) as u32).collect();
+            if let Some(bad) = t.iter().find(|&&i| i as usize >= n) {
+                return Err(format!("index {} is past the {} corners", bad, n));
+            }
+            t
+        }
+        _ => (0..n as u32).collect(),
+    };
+    let mut tris = tris;
+    tris.truncate(tris.len() / 3 * 3);
+    let nv = nums(&req.get("normal"));
+    let nrm: Vec<V3> = if nv.len() == p.len() {
+        (0..n).map(|i| norm([nv[i * 3], nv[i * 3 + 1], nv[i * 3 + 2]])).collect()
+    } else {
+        let mut acc = vec![[0.0f32; 3]; n];
+        for t in tris.chunks(3) {
+            let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            // the cross product's length is twice the area: bigger faces count more
+            let f = cross(sub(pos[b], pos[a]), sub(pos[c], pos[a]));
+            for &k in [a, b, c].iter() {
+                acc[k] = [acc[k][0] + f[0], acc[k][1] + f[1], acc[k][2] + f[2]];
+            }
+        }
+        acc.into_iter().map(|v| { let v = norm(v); if dot(v, v) < 0.5 { [0.0, 1.0, 0.0] } else { v } }).collect()
+    };
+    let cv = nums(&req.get("color"));
+    let cs = if req.get("colorSize").as_num(3.0) as usize == 4 { 4 } else { 3 };
+    let col = if cv.len() == n * cs {
+        Some((0..n).map(|i| [cv[i * cs], cv[i * cs + 1], cv[i * cs + 2]]).collect())
+    } else {
+        None
+    };
+    Ok(Geo { pos, nrm, tris, col })
 }
 
 fn args(a: &Json) -> Vec<f64> {
@@ -262,7 +329,7 @@ fn build_geo(kind: &str, av: &[f64]) -> Option<Geo> {
     };
     let mut tris = tris;
     tris.truncate(tris.len() / 3 * 3);
-    Some(Geo { pos, nrm, tris })
+    Some(Geo { pos, nrm, tris, col: None })
 }
 
 #[derive(Clone, Copy)]
@@ -591,6 +658,8 @@ pub struct World {
     /// height pictures read for the script (op "height"), None when not readable
     heights: HashMap<String, Option<crate::heights::HeightPic>>,
     geos: HashMap<String, Rc<Geo>>,
+    /// the game's own geometries (op "geometry"), by their id
+    buffers: HashMap<String, Rc<Geo>>,
     /// set by the engine around script calls and the render: the files and
     /// the game's folder, for models (only read while they are valid)
     pub vfs: *const Vfs,
@@ -628,6 +697,7 @@ impl World {
             models: HashMap::new(),
             heights: HashMap::new(),
             geos: HashMap::new(),
+            buffers: HashMap::new(),
             vfs: std::ptr::null(),
             dir: String::new(),
             cam: None,
@@ -678,7 +748,11 @@ impl World {
     /// {op: "raycast", x, y, all} what is under a point of the screen;
     /// {op: "project", x, y, z} a world point on the screen;
     /// {op: "height", src, u, v} a height picture's value 0..1 at u, v (null
-    /// when the picture is missing or not a PNG this reads).
+    /// when the picture is missing or not a PNG this reads);
+    /// {op: "geometry", id, position, normal?, color?, colorSize?, index?}
+    /// keeps a game's own geometry for meshes that name it (`<bufferGeometry
+    /// buffer={id}>`, `geometry={{buffer: id}}`), answering its corners and
+    /// triangles; {op: "disposeGeometry", id} forgets it.
     pub fn sync(&mut self, req: &Json) -> Json {
         match req.get("op").as_str().as_str() {
             "height" => {
@@ -701,6 +775,24 @@ impl World {
                     Some(Some(p)) => Json::Num(p.at(req.get("u").as_num(0.0), req.get("v").as_num(0.0))),
                     _ => Json::Null,
                 }
+            }
+            "geometry" => {
+                let id = req.get("id").as_str();
+                if id.is_empty() {
+                    return json::obj(vec![member("error", Json::Str("a geometry needs an id".into()))]);
+                }
+                match buffer_geo(req) {
+                    Ok(g) => {
+                        let (v, t) = (g.pos.len(), g.tris.len() / 3);
+                        self.buffers.insert(id, Rc::new(g));
+                        json::obj(vec![member("vertices", Json::Num(v as f64)), member("triangles", Json::Num(t as f64))])
+                    }
+                    Err(e) => json::obj(vec![member("error", Json::Str(e))]),
+                }
+            }
+            "disposeGeometry" => {
+                self.buffers.remove(&req.get("id").as_str());
+                Json::Bool(true)
             }
             "gltf" => match self.model(&req.get("src").as_str()) {
                 Ok(a) => json::obj(vec![
@@ -890,14 +982,20 @@ impl World {
         let order = prop(a, "renderOrder").map(|v| v.as_num(0.0) as i32).unwrap_or(order);
         match t.as_str() {
             "mesh" => {
-                let mut geo: Option<Rc<Geo>> = None;
+                // a game's own geometry: <mesh geometry={geo}> (three.js's BufferGeometry, serialized as {buffer: id})
+                let mut geo: Option<Rc<Geo>> = prop(a, "geometry").and_then(|g| self.buffers.get(&g.get("buffer").as_str()).cloned());
                 let mut mat = Mat { color: [1.0; 3], emissive: [0.0; 3], kind: 0, side: 0, flat: false, toon: None, spot: -1.0 };
+                let mut vertex_colors = false;
                 for c in kids.items().iter() {
                     let ct = c.get("t").as_str();
                     let ca = prop(c, "a").cloned().unwrap_or(Json::Null);
-                    if ct.ends_with("Geometry") {
+                    if ct == "bufferGeometry" {
+                        // <bufferGeometry> (its attributes were sent once with op "geometry")
+                        geo = self.buffers.get(&ca.get("buffer").as_str()).cloned();
+                    } else if ct.ends_with("Geometry") {
                         geo = self.geo(&ct, &ca);
                     } else if ct.ends_with("Material") {
+                        vertex_colors = prop(&ca, "vertexColors").map(|v| v.as_bool()).unwrap_or(false);
                         mat.color = prop(&ca, "color").map(|v| color(v, [1.0; 3])).unwrap_or([1.0; 3]);
                         mat.emissive = prop(&ca, "emissive").map(|v| color(v, [0.0; 3])).unwrap_or([0.0; 3]);
                         let ei = pnum(&ca, "emissiveIntensity", 1.0);
@@ -933,7 +1031,11 @@ impl World {
                     } else {
                         g.tris.clone()
                     };
-                    let col = vec![mat.color; pos.len()];
+                    // vertexColors: each corner's colour times the material's, as in three.js
+                    let col = match (&g.col, vertex_colors) {
+                        (Some(c), true) => c.iter().map(|v| [v[0] * mat.color[0], v[1] * mat.color[1], v[2] * mat.color[2]]).collect(),
+                        _ => vec![mat.color; pos.len()],
+                    };
                     let tris = if mat.side == 1 { tris.chunks(3).flat_map(|t| [t[0], t[2], t[1]]).collect() } else { tris };
                     ctx.items.push(Item { pos, nrm, col, emissive: mat.emissive, tris, kind: mat.kind, double: mat.side == 2, flat: mat.flat, toon: mat.toon, owner: ow, order, model: None, key: 0, brush: None, spot: mat.spot });
                 }
@@ -2048,5 +2150,37 @@ fn model_items(mi: &ModelInst, eye: V3, cam_f: V3, owner: u32, items: &mut Vec<I
                 items.push(Item { nrm: vec![fwd; pos.len()], col: vec![st.col; pos.len()], pos, emissive: [0.0; 3], tris: Vec::new(), kind: 1, double: false, flat: true, toon: None, owner, order: 0, model: None, key: 0, brush: Some(Rc::new(st.w.clone())), spot: -1.0 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rg_core::json::parse;
+
+    #[test]
+    fn a_buffer_geometry_gets_smooth_normals_and_colours() {
+        let g = buffer_geo(&parse(r#"{"position":[0,0,0, 1,0,0, 1,1,0, 0,1,0],"index":[0,1,2, 0,2,3],
+            "color":[1,0,0,1, 0,1,0,1, 0,0,1,1, 1,1,1,1],"colorSize":4}"#)).unwrap();
+        assert_eq!(g.pos.len(), 4);
+        assert_eq!(g.tris, vec![0, 1, 2, 0, 2, 3]);
+        // counter-clockwise seen from +z: every normal points at +z
+        for n in g.nrm.iter() {
+            assert!((n[2] - 1.0).abs() < 1e-5, "{:?}", n);
+        }
+        assert_eq!(g.col.as_ref().unwrap()[2], [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn a_buffer_geometry_without_index_is_a_triangle_list() {
+        let g = buffer_geo(&parse(r#"{"position":[0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,0,1, 0,1,1, 9,9,9]}"#)).unwrap();
+        assert_eq!(g.tris, vec![0, 1, 2, 3, 4, 5]);
+        assert!(g.col.is_none());
+    }
+
+    #[test]
+    fn a_bad_buffer_geometry_is_an_error() {
+        assert!(buffer_geo(&parse(r#"{"position":[0,0,0, 1,0,0]}"#)).is_err());
+        assert!(buffer_geo(&parse(r#"{"position":[0,0,0, 1,0,0, 0,1,0],"index":[0,1,3]}"#)).is_err());
     }
 }
