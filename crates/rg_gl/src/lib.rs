@@ -248,6 +248,10 @@ pub struct Renderer {
     atlas: u32,
     shelves: atlas::Shelves,
     runs: HashMap<String, Run>,
+    /// a text run found the atlas full while the frame was being built
+    atlas_full: bool,
+    /// the atlas may be started again for this frame (the frame's first build)
+    atlas_may_clear: bool,
     pics: HashMap<String, Pic>,
     pic_bytes: usize,
     frame: u64,
@@ -374,6 +378,8 @@ impl Renderer {
             atlas: 0,
             shelves: atlas::Shelves::new(ATLAS, ATLAS),
             runs: HashMap::new(),
+            atlas_full: false,
+            atlas_may_clear: true,
             pics: HashMap::new(),
             pic_bytes: 0,
             frame: 0,
@@ -705,10 +711,15 @@ impl Renderer {
         let at = match self.shelves.place(w, h) {
             Some(a) => a,
             None => {
-                // full: start the atlas again (this frame's runs are written anew)
-                self.shelves.clear();
-                self.runs.clear();
-                self.shelves.place(w, h)?
+                // Full. Not cleared here: the runs this frame has already
+                // placed would point at places the next runs write over (a
+                // long list on a tablet showed other lines' letters,
+                // 2026-12-19). `render` builds the frame again on an empty
+                // atlas; if even that is full, the run is left out.
+                if self.atlas_may_clear {
+                    self.atlas_full = true;
+                }
+                return None;
             }
         };
         gl::bind_texture(gl::TEXTURE_2D, self.atlas);
@@ -964,6 +975,16 @@ impl Renderer {
                     if text.is_empty() || t <= 0.0 {
                         continue;
                     }
+                    // a run wholly above or below the clip is not written to
+                    // the atlas (a long scrolled list: only what shows). Its
+                    // ink can reach outside its box, so half a line of margin;
+                    // only up and down, as a centred run may be wider than w.
+                    if rot == 0.0 {
+                        let px = Self::clip_px(v, x, y - h * 0.5, w.max(1.0), h * 2.0);
+                        if px[1] >= clip[1] + clip[3] || px[1] + px[3] <= clip[1] || clip[2] <= 0 || clip[3] <= 0 {
+                            continue;
+                        }
+                    }
                     let want = t * s;
                     let size = size_step(want);
                     let pad = (2.0 + size * 0.12).ceil() as i32;
@@ -1178,7 +1199,18 @@ impl Renderer {
         self.frame += 1;
         self.calls = 0;
         gl::pixel_store(gl::UNPACK_ALIGNMENT, 1);
+        self.atlas_full = false;
+        self.atlas_may_clear = true;
         self.build(host, nums, strings, tris, ptris, v);
+        if self.atlas_full {
+            // the frame's text did not fit beside the older runs: once more
+            // on an empty atlas, so every run this frame draws is its own
+            self.shelves.clear();
+            self.runs.clear();
+            self.atlas_full = false;
+            self.atlas_may_clear = false;
+            self.build(host, nums, strings, tris, ptris, v);
+        }
         self.vertex_count = self.verts.len() as u32;
         let s = v.scale * v.density;
         let aa = 1.0 / s.max(1e-3);
