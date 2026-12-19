@@ -10,3 +10,4 @@ stereo          | stereo      | --vr
 globes          | globes      | --paths
 globes-cpu      | globes      | --no-gpu-meshes
 blurlay         | blurlay     | --vr
+textatlas       | textatlas   | --dpr 4 --every-frame

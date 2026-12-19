@@ -1,0 +1,4 @@
+.s { width: 360px; height: 640px; background-color: #1b1f3b; }
+.list { width: 360px; flex-shrink: 0; }
+.row { width: 350px; height: 24px; margin-left: 5px; justify-content: center; }
+.txt { font-size: 22px; color: #ffffff; }

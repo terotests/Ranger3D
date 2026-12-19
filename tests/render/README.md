@@ -25,6 +25,7 @@ pixels red) and `<name>.txt` (rg shot's output).
 | stereo | thin bars and a slanted ring in both eyes | stereo |
 | blurlay | an out-of-focus box cut by the view's edge, so each headset eye paints a picture of its own size: no line at the smaller picture's top and right edges (Solar Pilot launch, 2026-12-02); its own limit in `expected/blurlay.max` | blurlay |
 | globes | a planet (globe shader) with boxes in front of, behind and beside it: the one behind is hidden, on the GPU path and on the CPU path | globes, globes-cpu |
+| textatlas | more text on screen than the 2048 × 2048 text atlas holds (four pixels a unit, painted every frame): every line reads right, no letters of other lines (Lataa pelejä on a tablet, 2026-12-19) | textatlas |
 
 The scenes are ordinary game folders: they also run on a phone or a Quest
 (copy one into RangerGames' `games/` and use `scripts/dev.sh`) and in the
