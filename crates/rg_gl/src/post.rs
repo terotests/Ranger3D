@@ -47,7 +47,7 @@ void main() {
 }";
 
 /// Distance and the circle of confusion from the depth texture (`dep`, its
-/// size the picture's or more: `dr.zw` scales uv to it). Window depth d is
+/// the picture's size: `dr.zw` scales uv to it, 1 1). Window depth d is
 /// (1/n - 1/z) / (1/n - 1/f) with n, f the depth range (scene3d.rs).
 const DOF_LIB: &str = "
 uniform highp sampler2D dep;
@@ -289,9 +289,8 @@ pub struct Post {
     u: [[i32; 12]; 6],
     failed: bool,
     scene: Pic,
-    /// the picture's depth: a renderbuffer, or with depth of field a square
-    /// depth texture `dsize` wide (one the size of the picture is not in
-    /// every backend's calls)
+    /// the picture's depth: a renderbuffer, or with depth of field / light
+    /// shafts a depth texture the picture's size (`dsize`: its longer side)
     depth: u32,
     dtex: u32,
     dsize: i32,
@@ -399,17 +398,13 @@ impl Post {
                     gl::delete_renderbuffer(self.depth);
                     self.depth = 0;
                 }
-                let s = w.max(h);
-                if self.dsize != s {
-                    if self.dtex != 0 {
-                        gl::delete_texture(self.dtex);
-                    }
-                    self.dtex = gl::create_shadow_map(s);
-                    gl::tex_parameter(gl::TEXTURE_COMPARE_MODE, 0);
-                    gl::tex_parameter(gl::TEXTURE_MIN_FILTER, gl::NEAREST);
-                    gl::tex_parameter(gl::TEXTURE_MAG_FILTER, gl::NEAREST);
-                    self.dsize = s;
+                // the picture's own size: WebGL calls a framebuffer whose
+                // attachments differ in size incomplete (a square one drew nothing)
+                if self.dtex != 0 {
+                    gl::delete_texture(self.dtex);
                 }
+                self.dtex = gl::create_depth_texture(w, h);
+                self.dsize = w.max(h);
                 gl::bind_framebuffer(self.scene.fbo);
                 gl::framebuffer_depth(self.dtex);
                 gl::framebuffer_ok()
@@ -478,8 +473,8 @@ impl Post {
             gl::active_texture(gl::TEXTURE2);
             gl::bind_texture(gl::TEXTURE_2D, p.dtex);
             gl::uniform1i(p.u[i][6], 2);
-            let k = 1.0 / p.dsize.max(1) as f32;
-            gl::uniform4f(p.u[i][7], s.dnear, s.dfar, w as f32 * k, h as f32 * k);
+            // the depth texture is the picture's size: uv as they are
+            gl::uniform4f(p.u[i][7], s.dnear, s.dfar, 1.0, 1.0);
             gl::uniform4f(p.u[i][8], s.focus, s.range, blur_px, if on { 1.0 } else { 0.0 });
         };
         if dof {
