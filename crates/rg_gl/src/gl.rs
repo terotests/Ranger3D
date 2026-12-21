@@ -605,6 +605,18 @@ mod api {
         super::shadow_params();
         t
     }
+    /// a w × h depth texture to sample as numbers (no compare, nearest), bound:
+    /// a picture's own depth (WebGL wants every attachment the same size)
+    pub fn create_depth_texture(w: i32, h: i32) -> u32 {
+        let mut t = 0;
+        unsafe {
+            glGenTextures(1, &mut t);
+            glBindTexture(super::TEXTURE_2D, t);
+            glTexStorage2D(super::TEXTURE_2D, 1, super::DEPTH_COMPONENT24, w, h);
+        }
+        super::depth_params();
+        t
+    }
     /// the bound framebuffer's depth: the texture's level 0
     pub fn framebuffer_depth(tex: u32) { unsafe { glFramebufferTexture2D(super::FRAMEBUFFER, super::DEPTH_ATTACHMENT, super::TEXTURE_2D, tex, 0) } }
     /// a texture array of `layers` layers w × h of `ifmt` (RGBA8, DEPTH24_STENCIL8), no mipmaps
@@ -762,6 +774,7 @@ mod sys {
         pub fn framebuffer_multiview(attach: u32, tex: u32, samples: i32, base: i32, n: i32) -> u32;
         pub fn create_texture_array(w: i32, h: i32, layers: i32, ifmt: u32) -> u32;
         pub fn create_shadow_map(size: i32) -> u32;
+        pub fn create_depth_texture(w: i32, h: i32) -> u32;
         pub fn framebuffer_depth(tex: u32);
         pub fn create_depth_stencil(w: i32, h: i32) -> u32;
         pub fn delete_renderbuffer(r: u32);
@@ -855,6 +868,11 @@ mod api {
         super::shadow_params();
         t
     }
+    pub fn create_depth_texture(w: i32, h: i32) -> u32 {
+        let t = unsafe { sys::create_depth_texture(w, h) };
+        super::depth_params();
+        t
+    }
     pub fn framebuffer_depth(tex: u32) { unsafe { sys::framebuffer_depth(tex) } }
     pub fn create_depth_stencil(w: i32, h: i32) -> u32 { unsafe { sys::create_depth_stencil(w, h) } }
     pub fn delete_renderbuffer(r: u32) { unsafe { sys::delete_renderbuffer(r) } }
@@ -938,6 +956,7 @@ mod api {
     pub fn framebuffer_multiview(attach: u32, tex: u32, samples: i32, base: i32, n: i32) -> bool { false }
     pub fn create_texture_array(w: i32, h: i32, layers: i32, ifmt: u32) -> u32 { 1 }
     pub fn create_shadow_map(size: i32) -> u32 { 1 }
+    pub fn create_depth_texture(w: i32, h: i32) -> u32 { 1 }
     pub fn framebuffer_depth(tex: u32) {}
     pub fn create_depth_stencil(w: i32, h: i32) -> u32 { 1 }
     pub fn delete_renderbuffer(r: u32) {}
@@ -957,6 +976,14 @@ pub use api::*;
 
 /// The bound texture as a shadow map: compared when sampled (LEQUAL),
 /// linear (2 × 2 compares blended), clamped.
+fn depth_params() {
+    tex_parameter(TEXTURE_MIN_FILTER, NEAREST);
+    tex_parameter(TEXTURE_MAG_FILTER, NEAREST);
+    tex_parameter(TEXTURE_WRAP_S, CLAMP_TO_EDGE);
+    tex_parameter(TEXTURE_WRAP_T, CLAMP_TO_EDGE);
+    tex_parameter(TEXTURE_COMPARE_MODE, 0);
+}
+
 fn shadow_params() {
     tex_parameter(TEXTURE_MIN_FILTER, LINEAR);
     tex_parameter(TEXTURE_MAG_FILTER, LINEAR);
