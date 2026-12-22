@@ -503,6 +503,11 @@ void main() {
     c = textureGrad(tex, vec2(sa.x - s * (p1 - 0.5), sa.y), gx, gy).rgb * w1 + textureGrad(tex, vec2(sa.x - s * (p2 - 0.5), sa.y), gx, gy).rgb * (1.0 - w1);
     if (tw > 0.0) { vec3 cb = textureGrad(tex, vec2(sb.x - s * (p1 - 0.5), sb.y), gx, gy).rgb * w1 + textureGrad(tex, vec2(sb.x - s * (p2 - 0.5), sb.y), gx, gy).rgb * (1.0 - w1);
       c = c * wq + cb * (1.0 - wq); } }
+// towards the horizon the ground's colour melts into the picture's own mean colour (its smallest level), by how
+// far its normal turns from the eye: seen at a slant the picture, read at one size across, glittered or stepped
+// at a bright horizon (Tero, the Quest: "the colours should blend into the horizon's colour by the normal")
+  if (useWin < 0.5 || wloc.x < -0.5) { float lb = 1.0 - smoothstep(0.02, 0.3, max(dot(-d, p), 0.0));
+    if (lb > 0.0) c = mix(c, textureLod(tex, vec2(0.5), 16.0).rgb, 0.85 * lb); }
   vec3 n = p;
   vec3 east = normalize(vec3(-p.y, p.x, 0.0) + vec3(1e-6, 0.0, 0.0)); vec3 north = cross(p, east);
 // far off (not close by) the heights add no slopes: the picture alone, as it is (the slopes fade in close by)
