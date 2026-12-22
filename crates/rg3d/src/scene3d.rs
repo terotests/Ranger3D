@@ -3386,8 +3386,9 @@ impl Scene {
     fn on_gpu(&self, o: &Obj, phong: bool) -> bool {
         self.gpu_ok && o.visible && o.opacity >= 1.0 && o.label.is_none() && o.puffs.is_empty() && o.burst.is_none() && o.splats.is_none()
             && !o.mesh.faces.is_empty() && !(self.blur_ok && o.blur > 0.0)
-            // (a flat screen's smooth meshes are lit per pixel: `ptris`)
-            && !(phong && o.smooth && o.mesh.horizon.len() != o.mesh.verts.len())
+            // (a flat screen's smooth meshes are lit per pixel: `ptris`; one with a
+            // game's hook is lit by it per pixel here too, with the smooth normal)
+            && !(phong && o.smooth && self.shader_key(&o.shader).is_empty() && o.mesh.horizon.len() != o.mesh.verts.len())
     }
 
     /// Why `on_gpu` is false (the first rule broken), for `paths`.
@@ -3404,7 +3405,7 @@ impl Scene {
             "puffs, a burst or splats"
         } else if self.blur_ok && o.blur > 0.0 {
             "out of focus (blur)"
-        } else if phong && o.smooth && o.mesh.horizon.len() != o.mesh.verts.len() {
+        } else if phong && o.smooth && self.shader_key(&o.shader).is_empty() && o.mesh.horizon.len() != o.mesh.verts.len() {
             "smooth, lit per pixel on a flat screen"
         } else if !gpu_lights {
             "lights"
@@ -5087,6 +5088,26 @@ mod mesh_tests {
         sc.diag = true;
         sc.render(&mut DrawStream::new(), 400.0, 400.0);
         assert_eq!((sc.paths[0].path, sc.paths[0].lost), ("blur", "its picture, normal map and hook (drawn plain)"));
+    }
+
+    #[test]
+    fn a_smooth_mesh_with_a_games_hook_stays_on_the_gpu_on_a_flat_screen() {
+        // without a hook a flat screen lights a smooth mesh per pixel itself
+        // (`ptris`); a hook does that on its own, from the GPU's corners
+        let mut sc = Scene::new();
+        sc.command("camera", &rg_core::json::parse(r#"{ "x": 0, "y": 0, "z": 10, "lookAt": [0, 0, 0] }"#));
+        let m = r#""shape": "mesh", "smooth": true, "verts": [0,0,0, 1,0,0, 1,1,0, 0,1,0.2], "tris": [0,1,2, 0,2,3]"#;
+        sc.command("add", &rg_core::json::parse(&format!(r#"{{ "id": "plain", {} }}"#, m)));
+        sc.command("add", &rg_core::json::parse(&format!(r#"{{ "id": "painted", {}, "material": {{ "shader": "paint" }} }}"#, m)));
+        sc.shaders.push(("paint".to_string(), "game:paint".to_string()));
+        sc.gl = true;
+        sc.unified = true;
+        sc.gpu_ok = true;
+        sc.mesh_ok = true;
+        let mut out = DrawStream::new();
+        sc.render(&mut out, 400.0, 400.0);
+        assert_eq!(sc.gdraws.len(), 1);
+        assert!(sc.mtris.is_empty());
     }
 
     #[test]
