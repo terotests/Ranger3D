@@ -31,7 +31,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// Perlin noise that repeats every `p` cells (x, y, z), about -1..1.
-pub(crate) fn perlin(x: f32, y: f32, z: f32, p: [i32; 3], seed: u32) -> f32 {
+fn perlin(x: f32, y: f32, z: f32, p: [i32; 3], seed: u32) -> f32 {
     let (xi, yi, zi) = (x.floor(), y.floor(), z.floor());
     let (fx, fy, fz) = (x - xi, y - yi, z - zi);
     let (xi, yi, zi) = (xi as i32, yi as i32, zi as i32);

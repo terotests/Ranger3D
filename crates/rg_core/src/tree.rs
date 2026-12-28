@@ -502,11 +502,13 @@ pub struct TreeMesh {
     pub tris: Vec<i64>,
     /// bark: how far along its branch a corner is, in repeats of a square picture
     pub along: Vec<f64>,
+    /// bark: the branch's radius at a corner
+    pub radii: Vec<f64>,
 }
 
 impl TreeMesh {
     fn empty() -> TreeMesh {
-        TreeMesh { verts: Vec::new(), normals: Vec::new(), uvs: Vec::new(), tris: Vec::new(), along: Vec::new() }
+        TreeMesh { verts: Vec::new(), normals: Vec::new(), uvs: Vec::new(), tris: Vec::new(), along: Vec::new(), radii: Vec::new() }
     }
 
     fn corner(&mut self, p: &P3, n: &P3, u: f64, v: f64) {
@@ -761,6 +763,7 @@ impl Tree {
                     let p = p3(s.origin.x + dir.x * s.radius, s.origin.y + dir.y * s.radius, s.origin.z + dir.z * s.radius);
                     m.corner(&p, &dir, (j as f64) / round * wraps, v);
                     m.along.push(along);
+                    m.radii.push(s.radius);
                     j = j + 1;
                 }
                 rings = rings + 1;

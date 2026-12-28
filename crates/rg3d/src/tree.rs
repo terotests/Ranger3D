@@ -121,7 +121,7 @@ fn leaf_color(kind: &str) -> V3 {
 
 fn bark_color(kind: &str) -> V3 {
     rgb(match kind {
-        "birch" => 0xf2eee6,
+        "birch" => 0xc9c4ba,
         "aspen" => 0xc9cbb4,
         "pine" => 0xb07a55,
         _ => 0x9a8672,
@@ -168,9 +168,29 @@ struct Crown {
     out: f64,
 }
 
+/// Smooth waves over the space, about -1..1.
+fn waves(p: V3) -> f64 {
+    ((p[0] * 1.7 + p[1] * 0.6 + 1.3).sin() + (p[1] * 1.1 - p[2] * 1.9 + 4.1).sin() + (p[2] * 1.3 + p[0] * 0.8 - p[1] * 1.7).sin()) / 2.2
+}
+
+/// A bark corner where it stands on a trunk that is not a turned pole: swellings
+/// and hollows, and the foot wider where the roots begin. And whether it is the trunk's.
+fn uneven(p: V3, n: V3, r: f64, top: f64) -> (V3, bool) {
+    let k = 1.0 / r.max(top * 0.004);
+    let mut by = r * 0.055 * waves([p[0] * k, p[1] * k * 0.45, p[2] * k]);
+    let trunk = (p[0] * p[0] + p[2] * p[2]).sqrt() < r * 1.6 + top * 0.02;
+    if trunk && p[1] < top * 0.12 {
+        // (five roots, more or less)
+        let a = p[2].atan2(p[0]);
+        let low = (-(p[1].max(0.0) / (top * 0.022)).powi(2)).exp();
+        by += r * low * (0.30 + 0.16 * (a * 5.0 + 0.8 * (a * 2.0).sin()).sin());
+    }
+    ([p[0] + n[0] * by, p[1] + n[1] * by, p[2] + n[2] * by], trunk)
+}
+
 /// One level's corners for the GPU: (lib/tree.glsl) the place, the normal,
 /// how the wind moves it, the colour, the place on the picture, the sun that gets in.
-fn corners(bark: &TreeMesh, leaf: &TreeMesh, k: f64, crown: &Crown, bark_col: V3, leaf_col: V3) -> Vec<f32> {
+fn corners(bark: &TreeMesh, leaf: &TreeMesh, k: f64, crown: &Crown, bark_col: &dyn Fn(f64, bool) -> V3, leaf_col: V3) -> Vec<f32> {
     let mut data: Vec<f32> = Vec::with_capacity((bark.tris.len() + leaf.tris.len()) * GSTRIDE);
     let inside = |p: V3| -> f64 {
         // 0 the crown's middle .. 1 its skin
@@ -186,11 +206,12 @@ fn corners(bark: &TreeMesh, leaf: &TreeMesh, k: f64, crown: &Crown, bark_col: V3
     };
     for &i in bark.tris.iter() {
         let i = i as usize;
-        let p = at(&bark.verts, i);
+        let n = at(&bark.normals, i);
+        let (p, trunk) = uneven(at(&bark.verts, i), n, bark.radii[i], crown.top);
         // the wood in the crown stands in its shade, the foot by the ground a little too
         let shade = if inside(p) < 1.0 && leaf.verts.len() > 0 { 0.62 } else { 1.0 };
         let foot = 0.72 + 0.28 * (p[1] / crown.top * 14.0).clamp(0.0, 1.0);
-        put(p, at(&bark.normals, i), 0.0, times(bark_col, [shade * foot; 3]), -bark.uvs[i * 2], bark.along[i], shade);
+        put(p, n, 0.0, times(bark_col((p[1] / crown.top).clamp(0.0, 1.0), trunk), [shade * foot; 3]), -bark.uvs[i * 2], bark.along[i], shade);
     }
     for t in leaf.tris.iter() {
         let i = *t as usize;
@@ -236,15 +257,25 @@ fn crown_of(tree: &Tree) -> Crown {
     }
 }
 
-fn grown(o: &TreeOptions, height: f64, bark_col: V3, leaf_col: V3, finest: usize) -> Grown {
+fn grown(o: &TreeOptions, height: f64, bark_col: V3, aged: &str, leaf_col: V3, finest: usize) -> Grown {
     let tree = grow(o);
     let crown = crown_of(&tree);
     let k = height / crown.top;
+    // the bark's colour by its height: an old foot is greyer
+    let by_height = |y: f64, trunk: bool| -> V3 {
+        let mix = |a: V3, b: V3, t: f64| [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t.clamp(0.0, 1.0));
+        match aged {
+            // a Scots pine's trunk: grey brown thick bark below, thin orange above
+            "pine" if trunk => mix(times(bark_col, [0.80, 0.98, 1.25]), bark_col, (y - 0.12) / 0.38),
+            "birch" if trunk => mix(times(bark_col, [0.62, 0.60, 0.57]), bark_col, y / 0.045),
+            _ => bark_col,
+        }
+    };
     let mut levels = Vec::new();
     for l in 0..=LEVEL_PX.len() {
         // (a level finer than is ever drawn is not made)
         let d = detail(l.max(finest));
-        let data = if l < finest { Vec::new() } else { corners(&tree.bark_mesh(&d), &tree.leaf_mesh(&d), k, &crown, bark_col, leaf_col) };
+        let data = if l < finest { Vec::new() } else { corners(&tree.bark_mesh(&d), &tree.leaf_mesh(&d), k, &crown, &by_height, leaf_col) };
         levels.push(Rc::new(GMesh { id: crate::scene3d::next_gen(), data }));
     }
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
@@ -310,14 +341,14 @@ impl Trees {
         let bark_col = crate::scene3d::color(&a.get("barkColor"), if pic.is_empty() { times(bark_color(&bark), rgb(o.bark_tint)) } else { [1.0; 3] });
         let height = a.get("height").as_num(metres(&name)).clamp(1e-3, 1e6);
         let finest = match a.get("detail").as_str().as_str() { "medium" => 1, "low" => 2, _ => 0 };
-        let key = format!("{}|{}|{}|{}|{:?}|{:?}|{}|{}", name, opt.write(), o.seed, o.leaf_count, leaf_col, bark_col, height, finest);
+        let key = format!("{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}", name, opt.write(), o.seed, o.leaf_count, leaf_col, bark_col, height, finest, bark);
         let g = GROWN.with(|m| m.borrow().get(&key).and_then(|w| w.upgrade())).unwrap_or_else(|| {
             if bare {
                 // (its last leaf at each branch's end is taken by its size)
                 o.leaf_count = 0;
                 o.leaf_size = 0.0;
             }
-            let g = Rc::new(grown(&o, height, bark_col, leaf_col, finest));
+            let g = Rc::new(grown(&o, height, bark_col, if pic.is_empty() { &bark } else { "" }, leaf_col, finest));
             GROWN.with(|m| {
                 let mut m = m.borrow_mut();
                 m.retain(|_, w| w.strong_count() > 0);
