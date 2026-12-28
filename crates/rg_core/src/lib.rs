@@ -16,6 +16,7 @@
 //! - `host`: what a game asks of the host: sounds, vibration, saves, 3D
 //! - `rng`: a seeded random number generator that answers the same on every
 //!   target
+//! - `tree`: procedural trees (a port of EZ-Tree): branches, leaves, triangles
 //! - `clock`: the frame clock (vsync steps, carry) and named time scales
 //! - `easing`: CSS and Penner easing curves read from text
 //! - `anim`: Web Animations, sequences with sounds and pauses, springs
@@ -30,4 +31,6 @@ pub mod host;
 pub mod input;
 pub mod json;
 pub mod rng;
+pub mod tree;
+pub mod tree_presets;
 pub mod vfs;

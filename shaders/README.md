@@ -38,6 +38,10 @@ What differs between hosts is passed as a define, not written twice:
   lights and projects them as scene3d.rs does on the CPU, then `mesh.fs` (a hook, the same
   `Mesh` values) or `plain.fs` (rg_shader `gpu.rs`). `mesh_gpu.vs` is the older, narrower
   way (a hooked smooth mesh under plain light), used when that is off (`?gpumesh=0`); a kept mesh's picture and places go with it
+- `lib/tree.glsl`, `lib/treefs.glsl`: trees (`rg.three add { shape: "tree" }`, rg3d `tree.rs`), under `RG_TREE`:
+  `rg_sway` bends a corner in the scene's wind in `gmesh.vs` and `shadow.vs`; `mesh.fs` takes leaf and bark
+  from two pictures (`u >= 1` leaf, cut by its alpha; `u <= 0` bark) and lets the sun through leaves.
+  The pictures are drawn by rg_gl `treetex.rs`
 - `lib/fog.glsl`: the scene's air (`rg_fog_amount`, `rg_fog_mix`): linear, exp, exp2 and height fog
   (rg_fog = mode, near or density, far or height, falloff); gmesh.vs hands it to `mesh.fs` and `plain.fs`
   per pixel (flat `v_fog`, `v_fogc`, `v_fey`, `v_fq`), so a big face is not fogged along its diagonal

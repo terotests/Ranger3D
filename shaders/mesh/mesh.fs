@@ -51,6 +51,9 @@ vec3 textured(Mesh m) { return m.col + m.base * (m.tex.rgb - 1.0) * m.dk; }
 #include "lib/water.glsl"
 #include "lib/fog.glsl"
 #include "<hook>"
+#ifdef RG_TREE
+#include "lib/treefs.glsl"
+#endif
 // The normal map's normal at the pixel: its tangent frame from how the place
 // and the picture's places change across the pixel (no tangents in the mesh).
 // The picture's (0, 0) is its top left, so the map's green (up) is -v.
@@ -84,13 +87,24 @@ void main() {
   vec3 n = normalize(v_n);
   vec3 v = normalize(v_p - rg_eye);
   vec2 uv = v_uvw > 0.5 ? world_uv(n) : v_uv;
+#ifdef RG_TREE
+  vec4 tx = rg_tree_picture(uv);
+#else
   vec4 tx = rg_textured > 0.5 ? texture(rg_tex, uv) : vec4(1.0);
+#endif
   vec3 col = v_col, dk = v_dk;
 #ifdef RG_SHADOW
   float sh = 1.0 - rg_sunlit(v_sc);
   col -= v_shc * sh;
   dk -= v_shd * sh;
 #endif
+#ifdef RG_TREE
+#ifdef RG_SHADOW
+  rg_tree_light(uv, tx, v, sh, n, col, dk);
+#else
+  rg_tree_light(uv, tx, v, 0.0, n, col, dk);
+#endif
+#else
   if (rg_bump > 0.0) {
     // the sun and lamps on the tilted normal instead of the smooth one
     vec3 nb = bumped(n, uv);
@@ -101,6 +115,7 @@ void main() {
     dk += d;
     n = nb;
   }
+#endif
   if (v_fog.x > 0.5) {
     vec3 fk, fa;
     rg_fog_mix(v_fq, v_fey, v_fog, v_fogc, fk, fa);

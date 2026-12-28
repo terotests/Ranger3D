@@ -8,12 +8,12 @@ other targets.
 
 | Crate | What |
 |---|---|
-| `crates/rg_core` | portable core (Ranger strict subset): JSON, VFS, frame clock, animations, easing, input events |
+| `crates/rg_core` | portable core (Ranger strict subset): JSON, VFS, frame clock, animations, easing, input events, the tree generator (`tree.rs`, a port of [EZ-Tree](https://github.com/dgreenheck/ez-tree), MIT) |
 | `crates/rg_shader` + `shaders/` | the GLSL: built-in stages, `lib/*.glsl`, the assembler (`#include`, host defines), game hooks |
 | `crates/rg_gl` | the draw stream painted with WebGL2 / OpenGL ES 3 in one surface |
 | `crates/rg_three` | [RangerThree](https://github.com/terotests/RangerThree)'s `three` crate built against our Ranger |
 | `crates/rg3d_c` | `rg3d::host::Host` behind a C ABI: a WebAssembly module (Sliqtly) or a native library (`r3d_new`, `r3d_set_scene`, `r3d_patch`, `r3d_frame`, `r3d_pick` …) |
-| `crates/rg3d` | the 3D scene: `rg.three` scene graph (`scene3d`), `<scene3d>` fiber (React Three Fiber names), glTF, globes, particles, clouds, splats, fluid, XR eyes, and the draw stream they write |
+| `crates/rg3d` | the 3D scene: `rg.three` scene graph (`scene3d`), `<scene3d>` fiber (React Three Fiber names), glTF, trees, globes, particles, clouds, splats, fluid, XR eyes, and the draw stream they write |
 
 Nothing here knows about CErXes, EVG or games. A host sends JSON commands and
 gets a draw stream, triangles and GPU draws that `rg_gl` paints.

@@ -47,6 +47,22 @@ try {
   out.okB = b.draw(240, 160, 1, 1 / 60);
   px = read(240, 160);
   out.middleB = px(120, 80);
+  // 3. a tree: leaves cut by the engine's own picture, bark, the sun's shadow
+  const t = r3d.world();
+  t.patch("scene", { shadows: true, wind: 0.5 });
+  t.patch("camera", { x: 0, y: 5, z: 14, lookAt: [0, 5, 0], fov: 50 });
+  t.patch("light", { id: "sun", type: "directional", x: 3, y: 6, z: 4, intensity: 1 });
+  t.patch("light", { id: "amb", type: "ambient", intensity: 0.5 });
+  t.patch("add", { id: "tree", shape: "tree", preset: "oak", height: 10 });
+  out.okT = t.draw(240, 240, 1, 1 / 60);
+  px = read(240, 240);
+  let green = 0, clear = 0;
+  for (let y = 20; y < 160; y += 2) for (let x = 40; x < 200; x += 2) {
+    const c = px(x, y);
+    if (c[3] < 10) clear++;
+    else if (c[1] > c[0] && c[1] > c[2]) green++;
+  }
+  out.tree = [green, clear];
   out.stats = r3d.stats();
 } catch (e) { out.error = String(e && e.stack || e); }
 window.__out = out;
@@ -81,5 +97,6 @@ check(out.cornerA[3] === 0, "see-through where nothing is drawn " + out.cornerA)
 check(out.pick.length > 0 && out.pick[0].name === "kuutio", "pick finds the box " + JSON.stringify(out.pick[0] || null));
 check(out.okB, "the scene graph painted");
 check(out.middleB[3] > 250 && out.middleB[2] > out.middleB[0], "the blue box lit in the middle " + out.middleB);
+check(out.okT && out.tree[0] > 1000 && out.tree[1] > 500, "a tree's leaves, sky between them (green, clear) " + out.tree);
 if (fail) console.log(logs.join("\n") + "\n" + out.stats);
 process.exit(fail ? 1 : 0);

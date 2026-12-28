@@ -78,6 +78,10 @@
 //!                                               // blend: "add" (light) or see-through, seed; time
 //!                                               // runs with the frames unless set { time }; where
 //!                                               // meshes are not drawn on the GPU: puffs in color
+//!                             | "tree"         // a grown tree or a forest (tree.rs has its options):
+//!                                               // preset: "oak" "birch" "spruce" …, seed, height,
+//!                                               // places: [[x, y, z, turn, scale], …]; moved by
+//!                                               // the scene's wind: 0..1 | { x, z, strength }
 //!                             | "splats"       // a baked particle run (src: a .rgps, splats.rs): axes,
 //!                                               // scale, palette (cold to hot), time; res (0.5: the
 //!                                               // density picture's pixels a screen pixel, less is
@@ -752,7 +756,7 @@ fn obj_mesh(a: &Json, shape: &str, size: &[f64], detail: Option<usize>) -> Mesh 
         heightfield(size, &hs)
     } else if shape == "mesh" {
         tri_mesh(a)
-    } else if shape == "puffs" || shape == "dust" || shape == "burst" || shape == "splats" || shape == "particles" {
+    } else if shape == "puffs" || shape == "dust" || shape == "burst" || shape == "splats" || shape == "particles" || shape == "tree" {
         Mesh::plain(Vec::new(), Vec::new())
     } else {
         mesh(shape, size, detail.unwrap_or(a.get("detail").as_num(12.0) as usize))
@@ -883,6 +887,8 @@ struct Obj {
     burst: Option<Box<crate::burst::Burst>>,
     /// a "particles" object: drawn on the GPU from the time (particles.rs)
     parts: Option<Box<crate::particles::Particles>>,
+    /// a "tree" object: grown trees where they stand (tree.rs)
+    trees: Option<Box<crate::tree::Trees>>,
     /// a "splats" object: its baked run and how it lies in the world
     splats: Option<Box<SplatRun>>,
     /// material.shader: a game's mesh() hook (rg.shader kind "mesh"), "" for the engine's look
@@ -1790,6 +1796,9 @@ pub struct Scene {
     /// which VR eye `render_eye` draws (the first sets the frame's shadow map)
     pub eye_no: usize,
     ground: Option<(f64, V3)>,
+    /// `wind`: its way (x, z) and strength, for the trees; and the frames' time (s)
+    wind: [f64; 3],
+    time: f64,
     cam: V3,
     look: V3,
     /// the camera's up (default world up): a ship can roll over
@@ -2092,6 +2101,8 @@ impl Scene {
             eye_no: 0,
             fog_color: [1.0, 1.0, 1.0],
             ground: None,
+            wind: [0.8, 0.6, 0.4],
+            time: 0.0,
             cam: [0.0, 4.0, 8.0],
             look: [0.0, 0.0, 0.0],
             up: [0.0, 1.0, 0.0],
@@ -2174,6 +2185,16 @@ impl Scene {
                 let fog = a.get("fog");
                 if !fog.is_null() {
                     self.fog = Fog::from_json(&fog);
+                }
+                match a.get("wind") {
+                    Json::Null => {}
+                    w @ Json::Obj(_) => {
+                        let (x, z) = (w.get("x").as_num(0.0), w.get("z").as_num(0.0));
+                        let l = (x * x + z * z).sqrt();
+                        let way = if l > 1e-9 { [x / l, z / l] } else { [self.wind[0], self.wind[1]] };
+                        self.wind = [way[0], way[1], w.get("strength").as_num(self.wind[2]).clamp(0.0, 4.0)];
+                    }
+                    w => self.wind[2] = w.as_num(0.0).clamp(0.0, 4.0),
                 }
                 if !a.get("post").is_null() {
                     self.post = Post::from_json(&a.get("post"));
@@ -2286,6 +2307,7 @@ impl Scene {
                     dust: shape == "dust",
                     burst: if shape == "burst" { Some(Box::new(crate::burst::Burst::new(a))) } else { None },
                     parts: None,
+                    trees: None,
                     splats: if shape == "splats" {
                         self.splat_bytes.take().and_then(crate::splats::Splats::new).map(|r| Box::new(SplatRun::new(r, a)))
                     } else {
@@ -2316,6 +2338,14 @@ impl Scene {
                 let mut o = o;
                 if shape == "particles" {
                     o.parts = Some(Box::new(crate::particles::Particles::new(a, o.color)));
+                }
+                if shape == "tree" {
+                    // (`mesh`: the coarsest level, for picking and hosts without GPU meshes)
+                    let t = crate::tree::Trees::new(a, &self.dir);
+                    o.mesh = Mesh::plain(t.grown.verts.clone(), t.grown.faces.clone());
+                    o.mesh.cols = t.grown.cols.clone();
+                    o.double = true;
+                    o.trees = Some(Box::new(t));
                 }
                 // a baked mesh file: the object's mesh is one of its parts
                 // (a glTF model: its parts are its primitives by picture, each with its picture)
@@ -2382,6 +2412,9 @@ impl Scene {
                     }
                     if let Some(p) = o.parts.as_mut() {
                         p.set(a, o.color, false);
+                    }
+                    if let Some(t) = o.trees.as_mut() {
+                        t.set(a);
                     }
                     if let Some(b) = o.burst.as_mut() {
                         b.time = a.get("time").as_num(b.time);
@@ -3274,13 +3307,23 @@ impl Scene {
     /// screen calls for, seen from the game camera (a headset's two eyes see
     /// the same form). Drawn live every frame in that form.
     fn pick_lods(&mut self, w: f64, h: f64) {
-        if !self.objs.iter().any(|o| !o.lod_px.is_empty()) {
+        if !self.objs.iter().any(|o| !o.lod_px.is_empty() || o.trees.is_some()) {
             return;
         }
         let (cam, _, _, _) = self.rig();
         let focal = if self.eye.is_some() { crate::xr::K } else { (h.max(1.0) / 2.0) / (self.fov.to_radians() / 2.0).tan() };
         let _ = w;
         for o in self.objs.iter_mut() {
+            if o.trees.is_some() {
+                let (lin, _) = obj_matrix(o);
+                let (pos, k, margin) = (o.pos, o.scale[0].abs().max(o.scale[1].abs()).max(o.scale[2].abs()), o.lod_margin);
+                let px = |c: V3, r: f64| {
+                    let d = sub(add(mat_apply(&lin, c), pos), cam);
+                    crate::lod::screen_size(r * k, dot(d, d).sqrt(), focal)
+                };
+                o.trees.as_mut().unwrap().pick_levels(&px, margin);
+                continue;
+            }
             if o.lod_px.is_empty() {
                 continue;
             }
@@ -3375,6 +3418,7 @@ impl Scene {
 
     /// The frames' time (seconds): GPU particles whose time the game does not set.
     pub fn advance(&mut self, dt: f64) {
+        self.time += dt;
         for o in self.objs.iter_mut() {
             if let Some(p) = o.parts.as_mut() {
                 p.advance(dt);
@@ -3389,6 +3433,55 @@ impl Scene {
             // (a flat screen's smooth meshes are lit per pixel: `ptris`; one with a
             // game's hook is lit by it per pixel here too, with the smooth normal)
             && !(phong && o.smooth && self.shader_key(&o.shader).is_empty() && o.mesh.horizon.len() != o.mesh.verts.len())
+    }
+
+    /// A "tree" object's trees in view, one draw each (rg_gl draws those alike as one).
+    #[allow(clippy::too_many_arguments)]
+    fn tree_draws(&self, o: &Obj, t: &crate::tree::Trees, lin: &[V3; 3], nrm: &[V3; 3], cam: V3, unseen: &dyn Fn(V3, f64, bool) -> bool, out: &mut Vec<GDraw>) {
+        let k = o.scale[0].abs().max(o.scale[1].abs()).max(o.scale[2].abs());
+        let mut uniforms = format!("wind={:.4},{:.4},{:.4},{:.4}", self.wind[0], self.wind[1], self.wind[2] * t.wind, self.time % 7200.0);
+        if !o.uniforms.is_empty() {
+            uniforms = format!("{};{}", uniforms, o.uniforms);
+        }
+        for (i, p) in t.places.iter().enumerate() {
+            let (c, r) = t.place_ball(p);
+            if unseen(add(mat_apply(lin, c), o.pos), r * k, false) {
+                continue;
+            }
+            // the object's matrix times the place's turn and scale
+            let (s, cs) = p.turn.sin_cos();
+            let turned = |m: &[V3; 3], k: f64| [mul(sub(mul(m[0], cs), mul(m[2], s)), k), mul(m[1], k), mul(add(mul(m[0], s), mul(m[2], cs)), k)];
+            let (a, b) = (turned(lin, p.scale), turned(nrm, 1.0));
+            let at = sub(add(mat_apply(lin, p.pos), o.pos), cam);
+            let mut m = [0f32; 12];
+            let mut n = [0f32; 9];
+            for q in 0..3 {
+                for j in 0..3 {
+                    m[q * 3 + j] = a[q][j] as f32;
+                    n[q * 3 + j] = b[q][j] as f32;
+                }
+                m[9 + q] = at[q] as f32;
+            }
+            out.push(GDraw {
+                obj: p.uid,
+                mesh: t.grown.levels[p.level].clone(),
+                m,
+                n,
+                mat: [0.0, 0.0, 0.0, 0.0],
+                hook: true,
+                key: self.shader_key(&o.shader).to_string(),
+                uniforms: uniforms.clone(),
+                texture: t.leaf.clone(),
+                uv: [1.0, 1.0],
+                normal_map: t.bark.clone(),
+                normal_k: if t.own_bark { 1.0 } else { 0.0 },
+                tint: [0, 1, 2].map(|q| (o.tint[q] * p.tint[q]) as f32),
+                // (each in its own time, moved by its height)
+                uvo: [((o.pos[0] + p.pos[0]) * 0.37 + (o.pos[2] + p.pos[2]) * 0.23 + i as f64 * 0.7).rem_euclid(6.2831853) as f32, (t.grown.height * p.scale * k) as f32, 0.0],
+                parts: None,
+                tree: true,
+            });
+        }
     }
 
     /// Why `on_gpu` is false (the first rule broken), for `paths`.
@@ -3416,7 +3509,9 @@ impl Scene {
 
     /// What of the object's look is not drawn ("" all of it), for `paths`.
     fn lost_look(o: &Obj, blurred: bool) -> &'static str {
-        if !o.texture.is_empty() && !o.uv_world && o.mesh.uvs.len() != o.mesh.verts.len() {
+        if o.trees.is_some() {
+            "a tree's leaves, bark, wind and places (the coarsest level is drawn plain, once)"
+        } else if !o.texture.is_empty() && !o.uv_world && o.mesh.uvs.len() != o.mesh.verts.len() {
             "its picture: the mesh has no uvs (give uvs, or uvWorld)"
         } else if blurred && (Self::textured(o) || Self::bumped(o) || !o.shader.is_empty()) {
             "its picture, normal map and hook (drawn plain)"
@@ -3740,7 +3835,7 @@ impl Scene {
                 return None;
             }
             let (lin, nrm) = obj_matrix(o);
-            let (c, rad) = Self::obj_ball(o);
+            let (c, rad) = o.trees.as_ref().map_or_else(|| Self::obj_ball(o), |t| t.ball());
             let k = o.scale[0].abs().max(o.scale[1].abs()).max(o.scale[2].abs());
             Some((lin, nrm, add(mat_apply(&lin, c), o.pos), rad * k))
         }).collect();
@@ -3783,6 +3878,19 @@ impl Scene {
                 // round the eye or the near plane (a wall, the sea floor): its corners' own depths
                 let a = [dot(lin[0], f), dot(lin[1], f), dot(lin[2], f)];
                 let b = dot(sub(o.pos, cam), f);
+                if let Some(t) = o.trees.as_ref() {
+                    let k = o.scale[0].abs().max(o.scale[1].abs()).max(o.scale[2].abs());
+                    for p in t.places.iter() {
+                        let (c, r) = t.place_ball(p);
+                        let z = c[0] * a[0] + c[1] * a[1] + c[2] * a[2] + b;
+                        if z + r * k >= near {
+                            // (among a tree's branches: from a hundredth of its size on)
+                            zmin = zmin.min((z - r * k).max(near).max(r * k * 0.01));
+                            zmax = zmax.max(z + r * k);
+                        }
+                    }
+                    continue;
+                }
                 for v in o.mesh.verts.iter() {
                     let z = v[0] * a[0] + v[1] * a[1] + v[2] * a[2] + b;
                     if z >= near {
@@ -3934,12 +4042,17 @@ impl Scene {
                         tint: [1.0; 3],
                         uvo: [0.0; 3],
                         parts: Some(Rc::new(u)),
+                        tree: false,
                     });
                 }
                 continue;
             }
             if let Some((lin, nrm, c, rad)) = g {
                 if *rad > 0.0 && unseen(*c, *rad, o.wsurf) {
+                    continue;
+                }
+                if let Some(t) = o.trees.as_ref() {
+                    self.tree_draws(o, t, lin, nrm, cam, &unseen, &mut gdraws);
                     continue;
                 }
                 let hook = self.hooked(o);
@@ -3978,6 +4091,7 @@ impl Scene {
                     tint: [o.tint[0] as f32, o.tint[1] as f32, o.tint[2] as f32],
                     uvo: [o.uv_off[0] as f32, o.uv_off[1] as f32, if o.uv_world { 1.0 } else { 0.0 }],
                     parts: None,
+                    tree: false,
                 });
                 drawn += o.mesh.faces.len();
                 continue;
@@ -4940,6 +5054,44 @@ mod mesh_tests {
         cpu.render(&mut DrawStream::new(), 400.0, 400.0);
         assert!(!cpu.tris.is_empty());
         assert!(cpu.tris.chunks_exact(6).all(|c| c[4] == 0.0 && c[5] == 0.0 && c[3] > 0.0), "red only");
+    }
+
+    #[test]
+    fn trees_are_grown_once_and_drawn_by_their_distance() {
+        let mut sc = Scene::new();
+        sc.command("camera", &rg_core::json::parse(r#"{ "x": 0, "y": 5, "z": 12, "lookAt": [0, 5, 0], "far": 5000 }"#));
+        sc.command("light", &rg_core::json::parse(r#"{ "id": "sun", "type": "directional", "x": 0, "y": 1, "z": 1, "intensity": 0.9 }"#));
+        sc.command("scene", &rg_core::json::parse(r#"{ "wind": { "x": 0, "z": 2, "strength": 0.5 } }"#));
+        // two in view, near and far; one behind the camera
+        sc.command("add", &rg_core::json::parse(r##"{ "id": "f", "shape": "tree", "preset": "birch", "height": 10,
+            "places": [[0, 0, 0, 1.2, 1], [20, 0, -900, 0, 0.5, "#ff0000"], [0, 0, 80]] }"##));
+        sc.command("add", &rg_core::json::parse(r#"{ "id": "g", "shape": "tree", "preset": "birch", "height": 10, "x": 3 }"#));
+        sc.gl = true;
+        sc.mesh_ok = true;
+        sc.gpu_ok = true;
+        sc.render(&mut DrawStream::new(), 800.0, 800.0);
+        assert_eq!(sc.gdraws.len(), 3, "the one behind is left out");
+        assert!(sc.gdraws.iter().all(|d| d.tree && d.hook && d.texture == "rg:tree/leaf/birch" && d.normal_map == "rg:tree/bark/birch"));
+        let (near, far, other) = (&sc.gdraws[0], &sc.gdraws[1], &sc.gdraws[2]);
+        assert!(Rc::ptr_eq(&near.mesh, &other.mesh), "alike trees of two objects share their corners");
+        assert!(far.mesh.data.len() * 8 < near.mesh.data.len(), "{} {}", far.mesh.data.len(), near.mesh.data.len());
+        assert_eq!(far.tint, [1.0, 0.0, 0.0]);
+        assert!((near.uvo[1] - 10.0).abs() < 1e-3 && (far.uvo[1] - 5.0).abs() < 1e-3, "their heights for the wind");
+        assert!(near.uniforms.starts_with("wind=0.0000,1.0000,0.5000,"), "{}", near.uniforms);
+        // as high as asked, its foot at the ground
+        let ys = near.mesh.data.chunks(GSTRIDE).map(|c| c[1]);
+        let (lo, hi) = ys.fold((f32::MAX, f32::MIN), |(a, b), y| (a.min(y), b.max(y)));
+        assert!((hi - 10.0).abs() < 0.3 && lo > -0.5 && lo < 0.5, "{lo} {hi}");
+        // moved nearer: another level; no leaves: bark only
+        sc.command("set", &rg_core::json::parse(r#"{ "id": "f", "places": [[0, 0, 0]] }"#));
+        sc.command("add", &rg_core::json::parse(r#"{ "id": "g", "shape": "tree", "preset": "birch", "height": 10, "leaves": false }"#));
+        sc.render(&mut DrawStream::new(), 800.0, 800.0);
+        assert_eq!(sc.gdraws.len(), 2);
+        assert!(sc.gdraws[1].mesh.data.chunks(GSTRIDE).all(|c| c[12] <= 0.0), "bark only");
+        // a host without GPU meshes: plain faces
+        sc.gpu_ok = false;
+        sc.render(&mut DrawStream::new(), 800.0, 800.0);
+        assert!(sc.gdraws.is_empty() && !sc.tris.is_empty());
     }
 
     #[test]

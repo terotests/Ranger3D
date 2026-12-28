@@ -30,4 +30,5 @@ pub mod picture;
 pub mod rig;
 pub mod scene3d;
 pub mod splats;
+pub mod tree;
 pub mod xr;

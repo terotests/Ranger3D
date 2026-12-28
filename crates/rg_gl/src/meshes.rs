@@ -220,11 +220,11 @@ fn group_draws(draws: &[GDraw]) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     // (particles: each a draw of its own, after the solid meshes)
     let parts: Vec<Vec<usize>> = draws.iter().enumerate().filter(|(_, d)| d.parts.is_some()).map(|(i, _)| vec![i]).collect();
-    let mut at: HashMap<(u64, bool, &str, &str, (&str, &str), [u32; 7]), usize> = HashMap::new();
+    let mut at: HashMap<(u64, (bool, bool), &str, &str, (&str, &str), [u32; 7]), usize> = HashMap::new();
     for (i, d) in draws.iter().enumerate().filter(|(_, d)| d.parts.is_none()) {
         let m = [d.mat[0].to_bits(), d.mat[1].to_bits(), d.mat[2].to_bits(), d.mat[3].to_bits(), d.uv[0].to_bits(), d.uv[1].to_bits(), d.normal_k.to_bits()];
         let pics = if d.hook { (d.texture.as_str(), d.normal_map.as_str()) } else { ("", "") };
-        let k = (d.mesh.id, d.hook, d.key.as_str(), if d.hook { d.uniforms.as_str() } else { "" }, pics, m);
+        let k = (d.mesh.id, (d.hook, d.tree), d.key.as_str(), if d.hook { d.uniforms.as_str() } else { "" }, pics, m);
         match at.get(&k) {
             Some(&g) => groups[g].push(i),
             None => {
@@ -487,6 +487,10 @@ impl Meshes {
                 Some(k) => (true, k),
                 None => (false, k),
             };
+            let (tree, k) = match k.strip_prefix("tree:") {
+                Some(k) => (true, k),
+                None => (false, k),
+            };
             let fs = match k.strip_prefix("hook:") {
                 Some("") => "mesh/mesh.fs".to_string(),
                 Some(k) => format!("game:{}", k),
@@ -499,7 +503,7 @@ impl Meshes {
                 "shadow" => "mesh/shadow.vs",
                 _ => "mesh/gmesh.vs",
             };
-            let defs = [(mv, "RG_MV"), (sh, "RG_SHADOW")].iter().filter(|d| d.0).map(|d| d.1).collect::<Vec<_>>().join(";");
+            let defs = [(mv, "RG_MV"), (sh, "RG_SHADOW"), (tree, "RG_TREE")].iter().filter(|d| d.0).map(|d| d.1).collect::<Vec<_>>().join(";");
             let made = match compile_with(vs, &fs, &defs) {
                 Ok(id) => {
                     let loc = |n: &str| gl::uniform_location(id, n);
@@ -572,7 +576,7 @@ impl Meshes {
                 continue;
             }
             let Some((vao, count)) = self.gbuf(d, now) else { continue };
-            let sp = if sh.is_some() { "sh:" } else { "" };
+            let sp = format!("{}{}", if sh.is_some() { "sh:" } else { "" }, if d.tree { "tree:" } else { "" });
             let mut key = if d.parts.is_some() { "parts".to_string() } else if d.hook { format!("{}hook:{}", sp, d.key) } else { format!("{}plain", sp) };
             if self.gprog(&key).is_none() && d.hook {
                 // the game's hook did not compile: the engine's own
@@ -608,6 +612,9 @@ impl Meshes {
                 }
             }
             calls += if d.parts.is_some() { self.draw_parts(d, &key, vao, count) } else { self.draw_group(d, &key, id, obj, texl, texdl, pics, vao, count, first, g.len()) };
+            if d.tree {
+                gl::enable(gl::CULL_FACE);
+            }
         }
         gl::disable(gl::CULL_FACE);
         gl::depth_mask(true);
@@ -711,11 +718,11 @@ impl Meshes {
                 gl::active_texture(gl::TEXTURE0);
             }
             gl::uniform1f(bump[1], if nmap.is_some() { d.normal_k } else { 0.0 });
-            for (name, nums) in parse_uniforms(&d.uniforms) {
-                let p = self.gprogs.get_mut(key).and_then(|p| p.as_mut()).unwrap();
-                let l = *p.u.entry(name.to_string()).or_insert_with(|| gl::uniform_location(id, &format!("u_{}", name)));
-                gl::uniformn(l, &nums);
+            if d.tree {
+                // (the leaves are seen from both sides)
+                gl::disable(gl::CULL_FACE);
             }
+            self.set_uniforms(key, id, &d.uniforms);
         }
         gl::bind_vertex_array(vao);
         gl::bind_buffer(gl::ARRAY_BUFFER, self.ginst);
@@ -783,7 +790,7 @@ impl Meshes {
                 continue;
             }
             let Some((vao, count)) = self.gbuf(d, now) else { continue };
-            let sp = if sh.is_some() { "mv:sh:" } else { "mv:" };
+            let sp = format!("{}{}", if sh.is_some() { "mv:sh:" } else { "mv:" }, if d.tree { "tree:" } else { "" });
             let mut key = if d.parts.is_some() { "mv:parts".to_string() } else if d.hook { format!("{}hook:{}", sp, d.key) } else { format!("{}plain", sp) };
             if self.gprog(&key).is_none() && d.hook {
                 key = format!("{}hook:", sp);
@@ -829,6 +836,9 @@ impl Meshes {
                 }
             }
             calls += if d.parts.is_some() { self.draw_parts(d, &key, vao, count) } else { self.draw_group(d, &key, id, obj, texl, texdl, pics, vao, count, first, g.len()) };
+            if d.tree {
+                gl::enable(gl::CULL_FACE);
+            }
         }
         gl::disable(gl::CULL_FACE);
         gl::depth_mask(true);
@@ -903,7 +913,6 @@ impl Meshes {
         if self.gprog("shadow").is_none() {
             return 0;
         }
-        let (id, sl) = self.gprogs.get("shadow").and_then(|p| p.as_ref()).map(|p| (p.id, p.shadow)).unwrap();
         self.calls_made += 1;
         let now = self.calls_made;
         gl::bind_framebuffer(self.shadow_fbo);
@@ -917,10 +926,6 @@ impl Meshes {
         gl::color_mask(false);
         gl::clear_depth(1.0);
         gl::clear(gl::DEPTH_BUFFER_BIT);
-        gl::use_program(id);
-        gl::uniform4f(sl[1], v[3], v[4], v[5], v[0]);
-        gl::uniform4f(sl[2], v[6], v[7], v[8], v[1]);
-        gl::uniform4f(sl[3], v[2], v[10], v[11], 0.0);
         // (casters: the solid meshes; not the water's surface, not particles)
         let casters: Vec<GDraw> = draws.iter().filter(|d| d.parts.is_none() && d.mat[3] < 0.5).cloned().collect();
         let groups = group_draws(&casters);
@@ -930,7 +935,11 @@ impl Meshes {
         for g in groups.iter() {
             let first = base;
             base += g.len();
-            let Some((vao, count)) = self.gbuf(&casters[g[0]], now) else { continue };
+            let d = &casters[g[0]];
+            let Some((vao, count)) = self.gbuf(d, now) else { continue };
+            if !self.use_shadow(d, &v) {
+                continue;
+            }
             gl::bind_vertex_array(vao);
             gl::bind_buffer(gl::ARRAY_BUFFER, self.ginst);
             for k in 0..9u32 {
@@ -946,6 +955,38 @@ impl Meshes {
         gl::bind_framebuffer(0);
         self.shadow_stamp = v[9];
         calls
+    }
+
+    /// The program that draws `d` into the shadow map: a tree's with its leaves'
+    /// picture (once a frame has drawn it) and the wind.
+    fn use_shadow(&mut self, d: &GDraw, v: &[f32; 12]) -> bool {
+        let key = if d.tree { "tree:shadow" } else { "shadow" };
+        let Some(p) = self.gprog(key) else { return false };
+        let (id, sl, texl, texdl) = (p.id, p.shadow, p.tex, p.textured);
+        gl::use_program(id);
+        gl::uniform4f(sl[1], v[3], v[4], v[5], v[0]);
+        gl::uniform4f(sl[2], v[6], v[7], v[8], v[1]);
+        gl::uniform4f(sl[3], v[2], v[10], v[11], 0.0);
+        if d.tree {
+            let t = self.prepared.get(&d.texture).copied();
+            if let Some(t) = t {
+                gl::active_texture(gl::TEXTURE0);
+                gl::bind_texture(gl::TEXTURE_2D, t);
+                gl::uniform1i(texl, 0);
+            }
+            gl::uniform1f(texdl, if t.is_some() { 1.0 } else { 0.0 });
+            self.set_uniforms(key, id, &d.uniforms);
+        }
+        true
+    }
+
+    /// A program's own uniforms ("name=1;…", `u_` before each name in the GLSL).
+    fn set_uniforms(&mut self, key: &str, id: u32, uniforms: &str) {
+        let Some(p) = self.gprogs.get_mut(key).and_then(|p| p.as_mut()) else { return };
+        for (name, nums) in parse_uniforms(uniforms) {
+            let l = *p.u.entry(name.to_string()).or_insert_with(|| gl::uniform_location(id, &format!("u_{}", name)));
+            gl::uniformn(l, &nums);
+        }
     }
 
     /// Where the frame's GPU particles go in the scene's triangles (a corner:
@@ -1078,7 +1119,7 @@ mod tests {
         use rg_shader::gpu::{GDraw, GMesh, GENV};
         use std::rc::Rc;
         let mut m = Meshes::default();
-        let draw = |mesh: &Rc<GMesh>| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: false, key: String::new(), uniforms: String::new(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, tint: [1.0; 3], uvo: [0.0; 3], parts: None };
+        let draw = |mesh: &Rc<GMesh>| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: false, key: String::new(), uniforms: String::new(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, tint: [1.0; 3], uvo: [0.0; 3], parts: None, tree: false };
         let a = Rc::new(GMesh { id: 1, data: vec![0.0; GSTRIDE * 3] });
         let b = Rc::new(GMesh { id: 2, data: vec![0.0; GSTRIDE * 6] });
         m.set_gdraws(&[draw(&a), draw(&b)], &[0.0; GENV]);
@@ -1100,7 +1141,7 @@ mod tests {
         let mut m = Meshes::default();
         let fish = Rc::new(GMesh { id: 1, data: vec![0.0; GSTRIDE * 3] });
         let rock = Rc::new(GMesh { id: 2, data: vec![0.0; GSTRIDE * 3] });
-        let draw = |mesh: &Rc<GMesh>, u: &str| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: true, key: "fish".into(), uniforms: u.into(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, tint: [1.0; 3], uvo: [0.0; 3], parts: None };
+        let draw = |mesh: &Rc<GMesh>, u: &str| GDraw { obj: 0, mesh: mesh.clone(), m: [0.0; 12], n: [0.0; 9], mat: [0.0; 4], hook: true, key: "fish".into(), uniforms: u.into(), texture: String::new(), uv: [1.0, 1.0], normal_map: String::new(), normal_k: 1.0, tint: [1.0; 3], uvo: [0.0; 3], parts: None, tree: false };
         // seventy fish of one kind, a rock among them, and a kind of its own uniforms
         let mut d: Vec<GDraw> = (0..70).map(|_| draw(&fish, "silver:1")).collect();
         d.insert(30, draw(&rock, "silver:1"));

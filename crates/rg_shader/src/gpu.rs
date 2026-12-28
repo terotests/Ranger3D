@@ -71,6 +71,10 @@ pub struct GDraw {
     /// numbers (`PSTRIDE` each), `m`'s place the object's, and these the
     /// numbers of shaders/particles/particles.vs's `rg_pu`
     pub parts: Option<Rc<[f32; PU]>>,
+    /// a tree (rg3d tree.rs): drawn with RG_TREE (shaders/lib/tree.glsl),
+    /// `texture` its leaves, `normal_map` its bark, `uvo` its own number and
+    /// height, `uniforms` with the wind; seen from both sides
+    pub tree: bool,
 }
 
 /// Random numbers a GPU particle (particles.vs a_r0, a_r1).

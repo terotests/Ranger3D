@@ -11,3 +11,6 @@ globes          | globes      | --paths
 globes-cpu      | globes      | --no-gpu-meshes
 blurlay         | blurlay     | --vr
 textatlas       | textatlas   | --dpr 4 --every-frame
+trees           | trees       | --paths
+trees-vr        | trees       | --vr
+trees-cpu       | trees       | --no-gpu-meshes
