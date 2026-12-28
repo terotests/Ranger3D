@@ -13,6 +13,7 @@
 pub mod atlas;
 pub mod blur;
 pub mod cloudnoise;
+pub mod treetex;
 pub mod clouds;
 pub mod gl;
 pub mod meshes;
@@ -253,6 +254,8 @@ pub struct Renderer {
     /// the atlas may be started again for this frame (the frame's first build)
     atlas_may_clear: bool,
     pics: HashMap<String, Pic>,
+    /// the engine's own pictures of trees (treetex.rs), made when first drawn
+    made: HashMap<String, u32>,
     pic_bytes: usize,
     frame: u64,
     verts: Vec<Vert>,
@@ -381,6 +384,7 @@ impl Renderer {
             atlas_full: false,
             atlas_may_clear: true,
             pics: HashMap::new(),
+            made: HashMap::new(),
             pic_bytes: 0,
             frame: 0,
             verts: Vec::with_capacity(16384),
@@ -600,6 +604,12 @@ impl Renderer {
     fn pictures_of(&mut self, names: Vec<String>, mut host: Option<&mut dyn Host>) -> std::collections::HashMap<String, u32> {
         let mut out = std::collections::HashMap::new();
         for src in names {
+            if src.starts_with(treetex::TREE_PICTURE) {
+                if let Some(t) = self.made_picture(&src) {
+                    out.insert(src, t);
+                }
+                continue;
+            }
             let t = match host.as_deref_mut() {
                 Some(h) => self.picture(h, &src).map(|p| p.0),
                 None => self.pics.get_mut(&src).filter(|p| p.state == 0).map(|p| {
@@ -612,6 +622,21 @@ impl Renderer {
             }
         }
         out
+    }
+
+    /// A tree's picture the engine draws itself (treetex.rs).
+    fn made_picture(&mut self, name: &str) -> Option<u32> {
+        if let Some(t) = self.made.get(name) {
+            return Some(*t);
+        }
+        let (n, px) = treetex::picture(name)?;
+        let t = gl::create_texture();
+        gl::active_texture(gl::TEXTURE0);
+        gl::bind_texture(gl::TEXTURE_2D, t);
+        gl::tex_parameter(gl::TEXTURE_MAG_FILTER, gl::LINEAR);
+        gl::tex_image(n, n, Some(&px));
+        self.made.insert(name.to_string(), t);
+        Some(t)
     }
 
     /// VR: asks the host for the hooked meshes' pictures (`Meshes::pictures`)

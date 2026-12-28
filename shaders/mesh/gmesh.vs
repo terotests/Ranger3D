@@ -55,10 +55,19 @@ out vec3 v_sc; out vec3 v_shc; out vec3 v_shd;
 vec3 place(vec3 p) { return rg_m0 * p.x + rg_m1 * p.y + rg_m2 * p.z + (rg_mt - RG_OFF); }
 
 #include "lib/fogat.glsl"
+#ifdef RG_TREE
+#include "lib/tree.glsl"
+#endif
 
 void main() {
   vec3 q = place(a_p);
+#ifdef RG_TREE
+  // (a_lp is how the wind moves the corner, rg_uvo the tree's own number and height)
+  q += rg_sway(a_p, a_lp, rg_uvo.xy);
+  vec3 lq = q;
+#else
   vec3 lq = place(a_lp);
+#endif
   vec3 n = normalize(rg_n0 * a_n.x + rg_n1 * a_n.y + rg_n2 * a_n.z);
   vec3 P = lq + rg_eye;
   vec3 base = a_col * rg_tint;
@@ -173,7 +182,11 @@ void main() {
   v_base = base;
   v_amb = rest;
   v_sun = sunl;
+#ifdef RG_TREE
+  v_uv = a_uv;
+#else
   v_uv = rg_uvo.z > 0.5 ? rg_uvo.xy : a_uv * rg_uvk + rg_uvo.xy;
+#endif
   v_uvw = rg_uvo.z;
   // what a unit of base becomes on the screen (lit, through the fog)
   v_dk = (rest + sunl * net) * k;
