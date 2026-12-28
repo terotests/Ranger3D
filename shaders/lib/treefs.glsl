@@ -4,6 +4,16 @@
 // bark's picture is the engine's (its shade and normal, rg_gl treetex.rs);
 // 0: a game's own picture (its colours).
 
+// The bark's picture at uv. The engine's is laid twice, the second turned round
+// the branch and moved along it, and one gives way to the other here and there:
+// its repeats do not show up the trunk.
+vec4 rg_bark(vec2 uv, vec2 dx, vec2 dy) {
+  vec4 a = textureGrad(rg_ntex, uv, dx, dy);
+  if (rg_bump < 0.5) return a;
+  float k = sin(uv.y * 2.17 + 1.3 * sin(uv.x * 6.2831853)) + sin(uv.y * 0.91 + 1.0);
+  return mix(a, textureGrad(rg_ntex, uv + vec2(0.43, 0.37), dx, dy), smoothstep(-0.12, 0.12, k));
+}
+
 // The picture at uv, what it leaves out thrown away.
 vec4 rg_tree_picture(vec2 uv) {
   // (the differences before the branch: the mipmaps' choice needs them)
@@ -17,8 +27,10 @@ vec4 rg_tree_picture(vec2 uv) {
     if (c.a * (1.0 + clamp(lod, 0.0, 6.0) * 0.12) < 0.5) discard;
     return vec4(c.rgb, 1.0);
   }
-  vec4 b = textureGrad(rg_ntex, uv, dx, dy);
-  return rg_bump > 0.5 ? vec4(b.rrr, 1.0) : vec4(b.rgb, 1.0);
+  vec4 b = rg_bark(uv, dx, dy);
+  // (the engine's: a shade, and how warm its colour is)
+  float w = b.a * 2.0 - 1.0;
+  return rg_bump > 0.5 ? vec4(b.r * vec3(1.0 + 0.16 * w, 1.0, 1.0 - 0.30 * w), 1.0) : vec4(b.rgb, 1.0);
 }
 
 // The light on it: the bark's bumps, the sun through the leaves. sh: how much
@@ -33,7 +45,7 @@ void rg_tree_light(vec2 uv, vec4 tx, vec3 v, float sh, inout vec3 n, inout vec3 
     float through = max(-nl, 0.0) * 0.40 + 0.14 + 0.55 * pow(max(dot(v, l), 0.0), 5.0);
     d = v_lc * through * (1.0 - 0.75 * sh) * vec3(1.10, 1.05, 0.45);
   } else if (rg_bump > 0.5) {
-    vec2 b = texture(rg_ntex, uv).yz * 2.0 - 1.0;
+    vec2 b = rg_bark(uv, dFdx(uv), dFdy(uv)).yz * 2.0 - 1.0;
     // round and along the branch, from how the places change on the screen
     vec3 q = v_p - rg_eye;
     vec3 p1 = dFdx(q), p2 = dFdy(q);
@@ -44,6 +56,8 @@ void rg_tree_light(vec2 uv, vec4 tx, vec3 v, float sh, inout vec3 n, inout vec3 
     if (m > 1e-30) {
       vec3 nb = normalize(n * sqrt(max(1.0 - dot(b, b), 0.05)) + (t * b.x + s * b.y) * inversesqrt(m));
       d = v_lc * (max(dot(nb, l), 0.0) - max(nl, 0.0)) * (1.0 - sh);
+      // (the sky's light from above, so that the shaded side has its bumps too)
+      d += v_amb * 0.45 * (nb.y - n.y);
       n = nb;
     }
   }

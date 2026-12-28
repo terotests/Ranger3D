@@ -8,9 +8,8 @@
 //!   green), A: where there is leaf; the shade goes on under the see-through
 //!   parts, so that smaller mipmaps have no dark rims.
 //! - `bark/<kind>`: bark that repeats both ways. R: its colour's share of the
-//!   mesh's, GB: its normal's x and y (0.5 flat).
-
-use crate::cloudnoise::perlin;
+//!   mesh's, GB: its normal's x and y (0.5 flat), A: how warm its colour is
+//!   (0.5 the mesh's own; below it greyer and bluer, above it yellower).
 
 /// Names of these pictures start so (no file of a game does: its paths start with "/").
 pub const TREE_PICTURE: &str = "rg:tree/";
@@ -20,7 +19,7 @@ pub fn picture(name: &str) -> Option<(i32, Vec<u8>)> {
     let name = name.strip_prefix(TREE_PICTURE)?;
     match name.split_once('/')? {
         ("leaf", kind) => Some((256, leaf(kind, 256))),
-        ("bark", kind) => Some((256, bark(kind, 256))),
+        ("bark", kind) => Some((512, bark(kind, 512))),
         _ => None,
     }
 }
@@ -281,9 +280,32 @@ fn leaf(kind: &str, n: usize) -> Vec<u8> {
     out
 }
 
-/// Perlin noise over the unit square that repeats: fx, fy cells across and up.
+/// Perlin noise over the unit square that repeats: fx, fy cells across and up,
+/// about -0.7..0.7. (Flat and with a short hash: a bark takes some thirty a pixel.)
 fn noise(u: f32, v: f32, fx: i32, fy: i32, seed: u32) -> f32 {
-    perlin(u * fx as f32, v * fy as f32, 0.5, [fx, fy, 1], seed)
+    let (x, y) = (u * fx as f32, v * fy as f32);
+    let (xf, yf) = (x.floor(), y.floor());
+    let (dx, dy) = (x - xf, y - yf);
+    let (x0, y0) = ((xf as i32).rem_euclid(fx), (yf as i32).rem_euclid(fy));
+    let x1 = if x0 + 1 == fx { 0 } else { x0 + 1 };
+    let y1 = if y0 + 1 == fy { 0 } else { y0 + 1 };
+    let slope = |cx: i32, cy: i32, dx: f32, dy: f32| {
+        let mut h = (cx as u32).wrapping_mul(0x9e3779b1) ^ (cy as u32).wrapping_mul(0x85ebca77) ^ seed.wrapping_mul(0xc2b2ae3d);
+        h = (h ^ (h >> 15)).wrapping_mul(0x2c1b3c6d);
+        h ^= h >> 13;
+        // eight ways
+        let (s, t) = (if h & 1 == 0 { dx } else { -dx }, if h & 2 == 0 { dy } else { -dy });
+        match (h >> 2) & 3 {
+            0 => s,
+            1 => t,
+            _ => (s + t) * 0.7071,
+        }
+    };
+    let fade = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let (a, b) = (fade(dx), fade(dy));
+    let top = slope(x0, y0, dx, dy) * (1.0 - a) + slope(x1, y0, dx - 1.0, dy) * a;
+    let low = slope(x0, y1, dx, dy - 1.0) * (1.0 - a) + slope(x1, y1, dx - 1.0, dy - 1.0) * a;
+    top * (1.0 - b) + low * b
 }
 
 /// The distances to the nearest and second nearest of points on a jittered
@@ -310,29 +332,117 @@ fn cells(u: f32, v: f32, fx: i32, fy: i32) -> (f32, f32, f32) {
     (a, b, id)
 }
 
-/// Bark at (u round, v along): how high it stands (0..1) and its colour's share.
-fn bark_at(kind: &str, u: f32, v: f32) -> (f32, f32) {
+/// Several sizes of noise at once, the finer the weaker.
+fn rough(u: f32, v: f32, fx: i32, fy: i32, seed: u32) -> f32 {
+    noise(u, v, fx, fy, seed) + 0.5 * noise(u, v, fx * 2, fy * 2, seed + 1) + 0.25 * noise(u, v, fx * 4, fy * 4, seed + 2)
+}
+
+/// A step from 0 to 1 between a and b without corners.
+fn soft(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How far x is from c on a circle of 1 round, with its sign.
+fn round_way(x: f32, c: f32) -> f32 {
+    let d = x - c;
+    d - d.round()
+}
+
+/// A mark that lies across the bark: its middle, half its width and height.
+struct Mark {
+    u: f32,
+    v: f32,
+    w: f32,
+    h: f32,
+}
+
+/// A birch's marks: the black cracks where the white has burst, and the short
+/// dark strokes.
+fn birch_marks() -> (Vec<Mark>, Vec<Mark>) {
+    let mut r = Rand(77);
+    let mut cracks: Vec<Mark> = [(0.30f32, 0.12f32, 0.26f32, 0.044f32), (0.86, 0.30, 0.13, 0.026), (0.55, 0.47, 0.10, 0.010), (0.12, 0.60, 0.17, 0.026), (0.68, 0.74, 0.27, 0.048), (0.20, 0.90, 0.07, 0.012)]
+        .iter()
+        .map(|m| Mark { u: m.0, v: m.1, w: m.2, h: m.3 })
+        .collect();
+    for _ in 0..7 {
+        cracks.push(Mark { u: r.next(), v: r.next(), w: r.about(0.028, 0.012), h: r.about(0.009, 0.004) });
+    }
+    let strokes = (0..46).map(|_| Mark { u: r.next(), v: r.next(), w: r.about(0.030, 0.022), h: r.about(0.0032, 0.0014) }).collect();
+    (cracks, strokes)
+}
+
+/// Bark at (u round, v along): how high it stands (0..1), its colour's share
+/// and how warm that is (-1..1).
+fn bark_at(kind: &str, marks: &(Vec<Mark>, Vec<Mark>), u: f32, v: f32) -> (f32, f32, f32) {
     let fine = noise(u, v, 24, 12, 3) * 0.5 + noise(u, v, 48, 32, 4) * 0.35;
+    let grain = noise(u, v, 128, 128, 5);
     match kind {
         "birch" => {
-            // white paper with dark lying marks and a few black scars
-            let mark = noise(u, v, 5, 40, 7) + 0.4 * noise(u, v, 13, 64, 8);
-            let m = ((mark - 0.36) * 7.0).clamp(0.0, 1.0);
-            let scar = ((noise(u, v, 3, 5, 9) + 0.35 * noise(u, v, 14, 14, 10) - 0.36) * 9.0).clamp(0.0, 1.0);
-            let grey = 0.93 + 0.08 * noise(u, v, 4, 6, 11) + 0.05 * fine;
-            (0.6 - 0.35 * m - 0.5 * scar + 0.05 * fine, grey * (1.0 - 0.62 * m) * (1.0 - 0.82 * scar))
+            // the white: chalky, stained, in thin sheets that end in ragged lying edges
+            let stain = rough(u, v, 3, 4, 11);
+            let sheet = (v * 9.0 + 0.9 * noise(u, v, 3, 9, 12) + 0.25 * noise(u, v, 16, 18, 13)).rem_euclid(1.0);
+            let edge = soft(0.0, 0.10, sheet) * (0.35 + 0.65 * soft(-0.1, 0.35, noise(u, v, 5, 9, 14)));
+            // fine lying lines, thick in places
+            let line = noise(u, v, 9, 120, 7) + 0.45 * noise(u, v, 26, 160, 8);
+            let line = soft(0.30, 0.62, line + 0.35 * noise(u, v, 4, 5, 9));
+            let mut stroke = 0.0f32;
+            for m in marks.1.iter() {
+                let dv = round_way(v, m.v) / m.h;
+                if dv.abs() >= 3.0 {
+                    continue;
+                }
+                let du = round_way(u, m.u) / m.w;
+                if du.abs() < 1.4 {
+                    stroke = stroke.max(soft(0.0, 0.5, 1.0 - du * du - dv.abs() * (0.8 + 0.4 * noise(u, v, 60, 60, 15))));
+                }
+            }
+            // the cracks: ragged, their upper and lower edges in upright tongues
+            let tongue = rough(u, v, 22, 7, 16);
+            let (mut crack, mut near) = (0.0f32, 0.0f32);
+            let bend = 0.018 * noise(u, v, 4, 3, 17);
+            for m in marks.0.iter() {
+                let (du, dv) = (round_way(u, m.u) / m.w, (round_way(v, m.v) + bend) / m.h);
+                if du.abs() > 1.6 || dv.abs() > 5.0 {
+                    continue;
+                }
+                let d = 1.0 - du * du * (1.0 + 0.5 * tongue) - dv.abs() / (1.0 + 1.5 * tongue).max(0.25);
+                crack = crack.max(soft(0.0, 0.22, d + 0.25 * noise(u, v, 70, 60, 18)));
+                near = near.max(soft(-1.6, 0.2, d));
+            }
+            // inside a crack: burnt-black cork in upright ridges, brown and grey on their tops
+            let cork = (0.5 + 0.8 * rough(u, v, 34, 12, 19)).clamp(0.0, 1.0);
+            let white = 0.86 + 0.09 * stain + 0.05 * fine + 0.05 * grain - 0.10 * (1.0 - edge) - 0.07 * near;
+            let shade = white * (1.0 - 0.42 * line) * (1.0 - 0.72 * stroke);
+            let dark = 0.07 + 0.24 * cork * cork + 0.04 * grain;
+            let h = 0.55 + 0.10 * stain + 0.07 * edge + 0.05 * fine + 0.03 * grain - 0.06 * line - 0.14 * stroke;
+            let h = h * (1.0 - crack) + crack * (0.38 + 0.42 * cork);
+            let warm = (0.45 * near + 0.40 * rough(u, v, 4, 3, 20) + 0.20 * (1.0 - edge)) * (1.0 - crack) + crack * 0.35 * cork;
+            (h, shade * (1.0 - crack) + dark * crack, warm)
         }
         "aspen" => {
             // smooth and pale with dark eyes
             let eye = ((noise(u, v, 5, 8, 21) + 0.3 * noise(u, v, 12, 28, 22) - 0.45) * 8.0).clamp(0.0, 1.0);
-            (0.6 - 0.4 * eye + 0.10 * fine, (0.86 + 0.10 * noise(u, v, 6, 5, 23) + 0.10 * fine) * (1.0 - 0.68 * eye))
+            (0.6 - 0.4 * eye + 0.10 * fine + 0.03 * grain, (0.86 + 0.10 * noise(u, v, 6, 5, 23) + 0.10 * fine + 0.04 * grain) * (1.0 - 0.68 * eye), 0.3 * noise(u, v, 4, 4, 24))
         }
         "pine" => {
-            // plates with dark cracks between them
-            let (wu, wv) = (u + 0.02 * noise(u, v, 7, 7, 31), v + 0.03 * noise(u, v, 6, 9, 32));
-            let (a, b, id) = cells(wu, wv, 7, 4);
-            let plate = ((b - a) * 4.5).clamp(0.0, 1.0);
-            (plate * 0.8 + 0.16 * fine, (0.34 + 0.52 * plate) * (0.82 + 0.3 * id) + 0.14 * fine)
+            // upright plates, bent and torn, with furrows of uneven width between them
+            let (wu, wv) = (u + 0.055 * rough(u, v, 5, 4, 31) + 0.020 * noise(u, v, 40, 30, 36), v + 0.050 * rough(u, v, 6, 5, 32) + 0.024 * noise(u, v, 40, 30, 37));
+            let (a, b, id) = cells(wu, wv, 7, 3);
+            let open = (0.5 + 1.3 * noise(u, v, 6, 5, 33)).clamp(0.0, 1.0);
+            let ragged = 0.17 * rough(u, v, 26, 20, 40);
+            // (some furrows are deep, some nearly grown over)
+            let plate = 1.0 - (0.30 + 0.70 * open) * (1.0 - soft(-0.02, 0.16 + 0.26 * open, b - a + ragged));
+            // each plate in thin flakes, one on another: every flake its own height and shade
+            let (fu, fv) = (u + 0.030 * rough(u, v, 9, 7, 34), v + 0.022 * rough(u, v, 9, 7, 35));
+            let (fa, fb, fid) = cells(fu, fv, 13, 11);
+            let (ga, gb, gid) = cells(fu + 0.31, fv + 0.17, 27, 19);
+            let flake = 0.60 * fid + 0.25 * gid + 0.15 * soft(0.0, 0.25, fb - fa) + 0.08 * soft(0.0, 0.3, gb - ga);
+            let cork = rough(u, v, 30, 44, 38);
+            let h = plate * (0.52 + 0.30 * flake) + 0.07 * cork + 0.035 * grain;
+            let shade = 0.22 + plate * (0.24 + 0.38 * flake + 0.08 * id) + 0.16 * cork + 0.08 * grain;
+            let warm = 0.45 * (gid - 0.5) + 0.6 * (fid - 0.6) + 0.35 * rough(u, v, 4, 3, 39) - 0.35 * (1.0 - plate);
+            (h, shade, warm)
         }
         _ => {
             // ridges that run up, part and meet
@@ -340,15 +450,16 @@ fn bark_at(kind: &str, u: f32, v: f32) -> (f32, f32) {
             let x = (u + bend) * 9.0;
             let ridge = 1.0 - ((x - x.floor()) * 2.0 - 1.0).abs();
             let cut = ((noise(u, v, 10, 9, 43) + 0.2) * 2.2).clamp(0.0, 1.0);
-            let h = (ridge * 1.7).min(1.0) * (0.55 + 0.45 * cut) + 0.22 * fine;
-            (h, 0.36 + 0.52 * h + 0.10 * noise(u, v, 5, 4, 44))
+            let h = (ridge * 1.7).min(1.0) * (0.55 + 0.45 * cut) + 0.22 * fine + 0.04 * grain;
+            (h, 0.36 + 0.52 * h + 0.10 * noise(u, v, 5, 4, 44) + 0.05 * grain, 0.4 * rough(u, v, 4, 3, 45))
         }
     }
 }
 
 fn bark(kind: &str, n: usize) -> Vec<u8> {
-    let at: Vec<(f32, f32)> = (0..n * n).map(|i| bark_at(kind, (i % n) as f32 / n as f32, (i / n) as f32 / n as f32)).collect();
-    let k = match kind { "birch" => 2.0, "aspen" => 2.5, _ => 5.0 };
+    let marks = birch_marks();
+    let at: Vec<(f32, f32, f32)> = (0..n * n).map(|i| bark_at(kind, &marks, (i % n) as f32 / n as f32, (i / n) as f32 / n as f32)).collect();
+    let k = match kind { "birch" => 5.0, "aspen" => 5.0, "pine" => 6.0, _ => 10.0 };
     let mut out = Vec::with_capacity(n * n * 4);
     for y in 0..n {
         for x in 0..n {
@@ -356,7 +467,8 @@ fn bark(kind: &str, n: usize) -> Vec<u8> {
             let (dx, dy) = ((h(x + n - 1, y) - h(x + 1, y)) * k, (h(x, y + n - 1) - h(x, y + 1)) * k);
             let l = (dx * dx + dy * dy + 1.0).sqrt();
             let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
-            out.extend_from_slice(&[b(at[y * n + x].1), b(dx / l * 0.5 + 0.5), b(dy / l * 0.5 + 0.5), 255]);
+            let c = at[y * n + x];
+            out.extend_from_slice(&[b(c.1), b(dx / l * 0.5 + 0.5), b(dy / l * 0.5 + 0.5), b(c.2 * 0.5 + 0.5)]);
         }
     }
     out
